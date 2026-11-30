@@ -8,6 +8,15 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-11-30
+
+### Added
+
+- A static landing page, published via GitHub Pages at
+  <https://ctrlaltdevelop.github.io/matching-engine/>, with a Three.js
+  visualization of the order book and a tour of the architecture, order
+  types, benchmarks and tests.
+
 ## [0.2.0] — 2026-11-26
 
 ### Added
@@ -75,7 +84,8 @@ cannot read the previous release's files is a major version.
 - Golden, property-based, replay, crash (killed subprocess) and gateway tests;
   engine, recovery and end-to-end benchmarks.
 
-[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/CtrlAltDevelop/matching-engine/releases/tag/v0.1.0

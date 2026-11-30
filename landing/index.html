@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Matching Engine — deterministic, durable, exact</title>
+<meta name="description" content="A price-time priority order book that matches deterministically, survives a crash with every acknowledged order intact, and publishes measured numbers rather than claimed ones." />
+<link rel="icon" href="data:," />
+<style>
+  :root{
+    --bg: #05070a;
+    --bg-alt: #0a0e14;
+    --panel: rgba(255,255,255,0.03);
+    --border: rgba(255,255,255,0.08);
+    --text: #e7ecf2;
+    --text-dim: #8b96a5;
+    --accent: #3ddc97;
+    --accent-2: #4f8cff;
+    --danger: #ff5d6c;
+    --mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+  }
+  *{ box-sizing: border-box; }
+  html,body{ margin:0; padding:0; }
+  body{
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.55;
+    overflow-x: hidden;
+  }
+  a{ color: var(--accent-2); text-decoration: none; }
+  a:hover{ text-decoration: underline; }
+
+  #hero-canvas{
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    display: block;
+  }
+
+  .scrim{
+    position: fixed;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    background:
+      radial-gradient(ellipse 80% 50% at 50% 0%, rgba(5,7,10,0) 0%, rgba(5,7,10,0.32) 55%, rgba(5,7,10,1) 100%);
+  }
+
+  header.nav{
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 18px 28px;
+    backdrop-filter: blur(6px);
+    background: linear-gradient(to bottom, rgba(5,7,10,0.65), rgba(5,7,10,0));
+  }
+  .brand{
+    display:flex; align-items:center; gap:10px;
+    font-weight: 600; letter-spacing: 0.02em; font-size: 15px;
+    white-space: nowrap;
+  }
+  .brand .dot{ width:8px; height:8px; border-radius:50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+  nav.links{ display:flex; gap:28px; font-size: 14px; color: var(--text-dim); }
+  nav.links a{ color: var(--text-dim); white-space: nowrap; }
+  nav.links a:hover{ color: var(--text); text-decoration:none; }
+  @media (max-width: 760px){
+    nav.links{ display:none; }
+    header.nav{ padding: 14px 18px; }
+  }
+  .nav-cta{
+    font-size: 13px;
+    padding: 8px 14px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text) !important;
+  }
+  .nav-cta:hover{ border-color: var(--accent); text-decoration:none; }
+
+  main{ position: relative; z-index: 2; }
+
+  .hero{
+    min-height: 100vh;
+    display:flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 120px 24px 80px;
+  }
+  @media (max-width: 760px){
+    .hero{ padding: 96px 20px 60px; }
+    .stat-strip{ gap: 28px 40px; }
+  }
+  .kicker{
+    font-family: var(--mono);
+    font-size: 12.5px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin-bottom: 18px;
+    opacity: 0.9;
+  }
+  h1.title{
+    font-size: clamp(32px, 6vw, 64px);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    max-width: 920px;
+    margin: 0 0 20px;
+    background: linear-gradient(180deg, #ffffff 0%, #c9d3e0 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  p.subtitle{
+    font-size: clamp(15px, 2vw, 18.5px);
+    color: var(--text-dim);
+    max-width: 680px;
+    margin: 0 0 36px;
+  }
+  .cta-row{ display:flex; gap:16px; flex-wrap: wrap; justify-content:center; }
+  .btn{
+    font-family: var(--mono);
+    font-size: 14px;
+    padding: 13px 22px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    transition: all 0.15s ease;
+  }
+  .btn-primary{
+    background: var(--accent);
+    color: #04160f !important;
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+  .btn-primary:hover{ box-shadow: 0 0 24px rgba(61,220,151,0.45); text-decoration:none; transform: translateY(-1px); }
+  .btn-ghost{ color: var(--text) !important; }
+  .btn-ghost:hover{ border-color: var(--text-dim); text-decoration:none; transform: translateY(-1px); }
+
+  .stat-strip{
+    display:flex; gap: 48px; flex-wrap: wrap; justify-content:center;
+    margin-top: 64px;
+    font-family: var(--mono);
+  }
+  .stat-strip .stat{ text-align:center; min-width: 120px; }
+  .stat-strip .stat .num{ font-size: 22px; font-weight: 700; color: var(--text); }
+  .stat-strip .stat .label{ font-size: 12px; color: var(--text-dim); margin-top: 4px; }
+
+  section{
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 110px 24px;
+  }
+  .section-head{ margin-bottom: 48px; text-align:center; }
+  .section-head .kicker{ margin-bottom: 10px; }
+  .section-head h2{ font-size: clamp(24px, 4vw, 34px); margin: 0 0 12px; letter-spacing: -0.01em; }
+  .section-head p{ color: var(--text-dim); max-width: 620px; margin: 0 auto; }
+
+  .grid-4{ display:grid; grid-template-columns: repeat(4, 1fr); gap: 18px; }
+  .grid-2{ display:grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
+  @media (max-width: 860px){ .grid-4{ grid-template-columns: repeat(2,1fr); } }
+  @media (max-width: 560px){ .grid-4, .grid-2{ grid-template-columns: 1fr; } }
+
+  .card{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 26px;
+  }
+  .card h3{ margin: 0 0 10px; font-size: 17px; }
+  .card p{ margin:0; color: var(--text-dim); font-size: 14.5px; }
+  .card .icon{
+    width: 34px; height:34px; border-radius:9px;
+    display:flex; align-items:center; justify-content:center;
+    background: rgba(61,220,151,0.1);
+    color: var(--accent);
+    margin-bottom: 16px;
+    font-family: var(--mono); font-weight:700;
+  }
+
+  .flow{
+    display:flex; align-items:center; justify-content:center; gap: 6px;
+    flex-wrap: wrap;
+    font-family: var(--mono); font-size: 13px;
+    color: var(--text-dim);
+    margin-top: 40px;
+  }
+  .flow .node{
+    padding: 10px 16px;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    color: var(--text);
+    background: var(--bg-alt);
+    white-space: nowrap;
+  }
+  .flow .node.on{ border-color: var(--accent); color: var(--accent); }
+  .flow .arrow{ color: var(--text-dim); }
+
+  table.spec{
+    width:100%;
+    border-collapse: collapse;
+    font-size: 14px;
+    font-family: var(--mono);
+  }
+  table.spec th, table.spec td{
+    text-align:left;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  table.spec th{ color: var(--text-dim); font-weight: 500; font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+  table.spec td:last-child, table.spec th:last-child{ color: var(--accent); text-align:right; }
+
+  pre.code{
+    background: var(--bg-alt);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px 22px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 13.5px;
+    color: #c7d3e0;
+    line-height: 1.7;
+  }
+  pre.code .cmt{ color: var(--text-dim); }
+  pre.code .str{ color: var(--accent); }
+
+  .bench-row{ display:flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 14px; }
+  .bench-row:last-child{ border-bottom: none; }
+  .bench-row .v{ color: var(--accent-2); }
+
+  footer{
+    position:relative; z-index:2;
+    border-top: 1px solid var(--border);
+    padding: 40px 24px 60px;
+    text-align:center;
+    color: var(--text-dim);
+    font-size: 13px;
+  }
+  footer a{ color: var(--text-dim); }
+  footer a:hover{ color: var(--text); }
+</style>
+</head>
+<body>
+
+<canvas id="hero-canvas"></canvas>
+<div class="scrim"></div>
+
+<header class="nav">
+  <div class="brand"><span class="dot"></span> matching-engine</div>
+  <nav class="links">
+    <a href="#architecture">Architecture</a>
+    <a href="#orderbook">Order book</a>
+    <a href="#benchmarks">Benchmarks</a>
+    <a href="#testing">Testing</a>
+    <a href="#quickstart">Quickstart</a>
+    <a href="#roadmap">Roadmap</a>
+  </nav>
+  <a class="nav-cta" href="https://github.com/CtrlAltDevelop/matching-engine" target="_blank" rel="noopener">GitHub →</a>
+</header>
+
+<main>
+  <section class="hero">
+    <div class="kicker">price-time priority · python 3.12+ · mypy --strict</div>
+    <h1 class="title">A matching engine that tells you<br/>what it actually did.</h1>
+    <p class="subtitle">
+      Deterministic down to queue position. Durable through a process killed mid-write.
+      Exact in integer ticks and lots. Every number on this page was measured, not estimated.
+    </p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="#quickstart">Run it locally</a>
+      <a class="btn btn-ghost" href="https://github.com/CtrlAltDevelop/matching-engine" target="_blank" rel="noopener">View source</a>
+    </div>
+    <div class="stat-strip">
+      <div class="stat"><div class="num">~206k</div><div class="label">cmd/s sustained</div></div>
+      <div class="stat"><div class="num">3.1 µs</div><div class="label">p50 latency</div></div>
+      <div class="stat"><div class="num">O(1)</div><div class="label">add / cancel</div></div>
+      <div class="stat"><div class="num">100%</div><div class="label">acked orders survive a kill -9</div></div>
+    </div>
+  </section>
+
+  <section id="features">
+    <div class="section-head">
+      <div class="kicker">why it's built this way</div>
+      <h2>Four guarantees, not four adjectives</h2>
+      <p>Each one is backed by a specific test suite, not a claim in a README.</p>
+    </div>
+    <div class="grid-4">
+      <div class="card">
+        <div class="icon">D</div>
+        <h3>Deterministic</h3>
+        <p>No clock or randomness inside the engine. The same log always rebuilds the same book, down to queue position, checked by a state hash.</p>
+      </div>
+      <div class="card">
+        <div class="icon">D</div>
+        <h3>Durable</h3>
+        <p>Checksummed, length-framed WAL with group commit. Torn writes are detected and cut off; corruption is refused; snapshots bound replay time.</p>
+      </div>
+      <div class="card">
+        <div class="icon">E</div>
+        <h3>Exact</h3>
+        <p>Integer ticks and lots from the gateway inwards. Decimals only on the wire, as strings — never a float near a price.</p>
+      </div>
+      <div class="card">
+        <div class="icon">T</div>
+        <h3>Tested like it fails</h3>
+        <p>Golden files, property-based invariants, replay determinism, and a real process killed mid-load — not just unit tests.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="architecture">
+    <div class="section-head">
+      <div class="kicker">architecture</div>
+      <h2>One worker per market, nothing shared</h2>
+      <p>Each market owns its own sequencer, WAL, snapshots and book. Orders are acknowledged only after they are on disk.</p>
+    </div>
+    <div class="flow">
+      <div class="node">Client</div>
+      <div class="arrow">→</div>
+      <div class="node">Gateway (FastAPI)</div>
+      <div class="arrow">→</div>
+      <div class="node on">Sequencer</div>
+      <div class="arrow">→</div>
+      <div class="node on">WAL · group commit</div>
+      <div class="arrow">→</div>
+      <div class="node">Engine</div>
+      <div class="arrow">→</div>
+      <div class="node">Events → caller + WS feed</div>
+    </div>
+  </section>
+
+  <section id="orderbook">
+    <div class="section-head">
+      <div class="kicker">order book</div>
+      <h2>Price levels in a SortedList, orders in a linked list</h2>
+      <p>Bid keys are negated prices, so on both sides <code>keys[0]</code> is the best level and "crosses the limit" is one comparison.</p>
+    </div>
+    <table class="spec">
+      <thead><tr><th>Operation</th><th>Complexity</th></tr></thead>
+      <tbody>
+        <tr><td>Add at an existing price level</td><td>O(1)</td></tr>
+        <tr><td>Add at a new price level</td><td>O(log L)</td></tr>
+        <tr><td>Cancel (level stays non-empty)</td><td>O(1)</td></tr>
+        <tr><td>Cancel (last order at its level)</td><td>O(log L)</td></tr>
+        <tr><td>Best bid / ask</td><td>O(1)</td></tr>
+        <tr><td>Fill against the head of the best level</td><td>O(1) per fill</td></tr>
+        <tr><td>L2 depth, top n levels</td><td>O(n)</td></tr>
+        <tr><td>FOK fillability check</td><td>O(levels crossed), no mutation</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section id="order-types">
+    <div class="section-head">
+      <div class="kicker">order types &amp; rules</div>
+      <h2>Every command produces an ordered event list</h2>
+      <p><code>order_accepted</code>, <code>trade</code>, <code>order_cancelled</code> (reason <code>user</code>, <code>unfilled</code> or <code>self_trade</code>), <code>order_rejected</code> — each carrying the command's <code>seq</code> and <code>ts</code>.</p>
+    </div>
+    <table class="spec">
+      <thead><tr><th>Feature</th><th>Behaviour</th></tr></thead>
+      <tbody>
+        <tr><td>Limit</td><td>Matches at the resting price; the remainder rests if GTC</td></tr>
+        <tr><td>Market</td><td>Sweeps the book; must be IOC or FOK — no price to rest at</td></tr>
+        <tr><td>GTC / IOC / FOK</td><td>Rest / cancel unfilled / fill completely or reject with no trades</td></tr>
+        <tr><td>Post-only</td><td>Rejected if it would take liquidity; must be GTC</td></tr>
+        <tr><td>Self-trade prevention</td><td><code>cancel_taker</code> (default), <code>cancel_maker</code>, <code>cancel_both</code>, or <code>none</code></td></tr>
+        <tr><td>Cancel</td><td>Owner only; cancelling a filled or unknown order is rejected</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section id="benchmarks">
+    <div class="section-head">
+      <div class="kicker">measured, not estimated</div>
+      <h2>Benchmarks</h2>
+      <p>Windows 11, i7-7700HQ (4c/8t laptop), 32 GB RAM, SATA SSD, CPython 3.14.7. Every figure is the median of several runs.</p>
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <h3>Engine, in-process</h3>
+        <p style="margin-bottom:14px;">1M commands · 189,443 trades · 411,172 orders resting</p>
+        <div class="bench-row"><span>Throughput</span><span class="v">185k–242k cmd/s</span></div>
+        <div class="bench-row"><span>Latency p50</span><span class="v">3.1–4.6 µs</span></div>
+        <div class="bench-row"><span>Latency p99</span><span class="v">21.5–26.6 µs</span></div>
+        <div class="bench-row"><span>Latency p99.9</span><span class="v">45.1–104.4 µs</span></div>
+      </div>
+      <div class="card">
+        <h3>End to end over HTTP</h3>
+        <p style="margin-bottom:14px;">Real uvicorn + httptools, 64 connections, 4 client processes</p>
+        <div class="bench-row"><span>fsync on · p50</span><span class="v">3.8 ms</span></div>
+        <div class="bench-row"><span>fsync off · p50</span><span class="v">1.9 ms</span></div>
+        <div class="bench-row"><span>fsync on · throughput</span><span class="v">894 orders/s</span></div>
+        <div class="bench-row"><span>fsync off · throughput</span><span class="v">1,320 orders/s</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="testing">
+    <div class="section-head">
+      <div class="kicker">tested the way it can fail</div>
+      <h2>Not just unit tests</h2>
+      <p><code>make check</code> runs ruff, ruff format --check, mypy --strict and pytest together.</p>
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <h3>Golden &amp; property tests</h3>
+        <p>Exact event streams for partial fills, level sweeps, time priority, IOC/FOK remainders, cancel rejections, post-only and all three STP modes. Hypothesis then throws random flows at the book and checks it is never crossed, every lot is accounted for, and no fill beats the taker's limit.</p>
+      </div>
+      <div class="card">
+        <h3>Recovery &amp; crash tests</h3>
+        <p>The same WAL replayed twice gives the same state hash. A truncated or corrupted last record is detected and repaired. A real writer process is killed (<code>SIGKILL</code> / <code>TerminateProcess</code>) mid-load, and every acknowledged sequence number still comes back.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="quickstart">
+    <div class="section-head">
+      <div class="kicker">try it now</div>
+      <h2>Quickstart</h2>
+      <p>No account needed. One process, one port, OpenAPI docs included.</p>
+    </div>
+    <pre class="code"><span class="cmt"># install &amp; serve</span>
+uv sync --all-extras
+uv run matching-engine serve            <span class="cmt"># http://127.0.0.1:8000/docs</span>
+
+<span class="cmt"># rest a sell, then take part of it with a market buy</span>
+curl -s localhost:8000/markets/BTC-USDT/orders -H 'content-type: application/json' \
+  -d '{<span class="str">"account"</span>: 2, <span class="str">"side"</span>: <span class="str">"sell"</span>, <span class="str">"price"</span>: <span class="str">"64000.50"</span>, <span class="str">"quantity"</span>: <span class="str">"0.5"</span>}'
+curl -s localhost:8000/markets/BTC-USDT/orders -H 'content-type: application/json' \
+  -d '{<span class="str">"account"</span>: 1, <span class="str">"side"</span>: <span class="str">"buy"</span>, <span class="str">"type"</span>: <span class="str">"market"</span>, <span class="str">"quantity"</span>: <span class="str">"0.2"</span>}'
+
+curl -s localhost:8000/markets/BTC-USDT/depth        <span class="cmt"># L2</span>
+<span class="cmt"># live feed: ws://localhost:8000/markets/BTC-USDT/ws</span></pre>
+    <p style="text-align:center; color:var(--text-dim); font-size:14px; margin-top:28px;">
+      Or with Docker: <code>docker compose up --build</code>. State lives in the <code>engine-data</code> volume. To inspect a market's files after a crash without changing them: <code>uv run matching-engine verify data/BTC-USDT</code>.
+    </p>
+  </section>
+
+  <section id="configuration">
+    <div class="section-head">
+      <div class="kicker">configuration</div>
+      <h2>Environment variables</h2>
+      <p>Every knob that changes durability, throughput or memory behaviour, with its default.</p>
+    </div>
+    <table class="spec">
+      <thead><tr><th>Variable</th><th>Default</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>ME_DATA_DIR</code></td><td>data</td><td>One subdirectory per market: wal/, snapshots/</td></tr>
+        <tr><td><code>ME_MARKETS</code></td><td>BTC-USDT:0.01:0.00001, …</td><td>SYMBOL:TICK:LOT, comma-separated</td></tr>
+        <tr><td><code>ME_FSYNC</code></td><td>1</td><td>0 leaves flushing to the OS</td></tr>
+        <tr><td><code>ME_BATCH_MAX</code></td><td>512</td><td>Commands per group commit</td></tr>
+        <tr><td><code>ME_QUEUE_MAX</code></td><td>10000</td><td>Pending commands per market before 503</td></tr>
+        <tr><td><code>ME_SNAPSHOT_EVERY</code></td><td>100000</td><td>Commands between checkpoints</td></tr>
+        <tr><td><code>ME_DEPTH_LEVELS</code></td><td>20</td><td>L2 levels pushed over WebSocket</td></tr>
+        <tr><td><code>ME_SUBSCRIBER_QUEUE</code></td><td>1000</td><td>Messages buffered per subscriber before it's dropped</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section id="roadmap">
+    <div class="section-head">
+      <div class="kicker">what's next</div>
+      <h2>Roadmap</h2>
+      <p>The engine boundary (<code>process</code>, <code>export_state</code>, <code>restore</code>, <code>state_hash</code>) is drawn so the next step is a swap, not a rewrite.</p>
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <h3>Rust core via PyO3</h3>
+        <p>Same boundary, published numbers side by side. The golden, property and replay suites become the acceptance tests.</p>
+      </div>
+      <div class="card">
+        <h3>A process per market</h3>
+        <p>Fed over a ring buffer or shared-memory queue, so markets stop sharing one GIL.</p>
+      </div>
+      <div class="card">
+        <h3>Client order ids</h3>
+        <p>Idempotent retries after a timeout, plus stop / stop-limit orders and amend with defined priority rules.</p>
+      </div>
+      <div class="card">
+        <h3>Replication &amp; ledger hooks</h3>
+        <p>Acknowledge once a follower has the WAL record; hold funds before sequencing and settle on trade events.</p>
+      </div>
+    </div>
+    <p style="text-align:center; color:var(--text-dim); font-size:13.5px; margin-top:28px;">
+      Known today: no auth, risk checks or balances — the <code>account</code> field is trusted as sent. See
+      <a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/SECURITY.md" target="_blank" rel="noopener">SECURITY.md</a>.
+    </p>
+  </section>
+</main>
+
+<footer>
+  <div style="display:flex; gap:28px; justify-content:center; flex-wrap:wrap; margin-bottom:18px; font-family:var(--mono); font-size:12.5px;">
+    <a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/docs/adr/0001-single-threaded-engine-per-market.md" target="_blank" rel="noopener">ADR 1 · one engine per market</a>
+    <a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/docs/adr/0002-wal-format-and-fsync-policy.md" target="_blank" rel="noopener">ADR 2 · WAL &amp; fsync</a>
+    <a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/docs/adr/0003-integer-ticks-and-lots.md" target="_blank" rel="noopener">ADR 3 · integer ticks</a>
+    <a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/docs/adr/0004-python-first-with-a-rust-path.md" target="_blank" rel="noopener">ADR 4 · Rust path</a>
+    <a href="https://pypi.org/project/matching-engine/" target="_blank" rel="noopener">PyPI</a>
+  </div>
+  MIT licensed · © 2026 Mohammad Zarif ·
+  <a href="https://github.com/CtrlAltDevelop/matching-engine" target="_blank" rel="noopener">github.com/CtrlAltDevelop/matching-engine</a>
+</footer>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three/three.module.js"
+  }
+}
+</script>
+<script type="module" src="./scene.js"></script>
+</body>
+</html>

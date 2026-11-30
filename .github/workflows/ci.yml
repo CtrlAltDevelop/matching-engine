@@ -21,7 +21,7 @@ jobs:
     permissions:
       contents: read
     with:
-      python-version: "3.14"
+      python-version: "3.15"
       # Runtime pins from `make requirements` (uv export). The project itself
       # is installed below, not listed there, so pip-audit only audits what
       # comes from PyPI.

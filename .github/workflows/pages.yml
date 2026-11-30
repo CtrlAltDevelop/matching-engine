@@ -2,12 +2,11 @@
 name: Pages
 
 on:
-  push:
+  pull_request:
     branches: [main]
     paths:
-      - "landing/**"
-      - ".github/workflows/pages.yml"
-  workflow_dispatch:
+      - 'landing/**'
+      - '.github/workflows/pages.yml'
 
 concurrency:
   group: pages

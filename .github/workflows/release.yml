@@ -1,9 +1,9 @@
 # =============================================================================
 # Release: build once, publish to PyPI with trusted publishing.
 # =============================================================================
-# Runs on a version tag. No API token exists anywhere: PyPI trusts this
-# workflow's OIDC identity, configured once under the project's "Publishing"
-# settings (owner CtrlAltDevelop, repo matching-engine, workflow
+# Builds pull requests and publishes version tags. No API token exists:
+# PyPI trusts this workflow's OIDC identity, configured once under the project's
+# "Publishing" settings (owner CtrlAltDevelop, repo matching-engine, workflow
 # release.yml, environment pypi).
 #
 # The publish job lives in this file, not in the shared reusable workflow
@@ -15,6 +15,8 @@ name: Release
 on:
   pull_request:
     branches: [main]
+  push:
+    tags: ["v*"]
 
 permissions: {}
 
@@ -33,6 +35,7 @@ jobs:
         with:
           python-version: "3.15"
       - name: Tag matches the package version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
           version=$(uv version --short)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
@@ -48,6 +51,7 @@ jobs:
 
   publish:
     name: Publish to PyPI
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10

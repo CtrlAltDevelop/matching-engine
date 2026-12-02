@@ -12,13 +12,13 @@ format:
 	uv run ruff format .
 
 typecheck:
-	uv run mypy
+	uv run --all-extras mypy
 
 test:
-	uv run pytest
+	uv run --all-extras pytest
 
 test-fast:  ## Skip the subprocess crash test
-	uv run pytest -m "not slow"
+	uv run --all-extras pytest -m "not slow"
 
 check: lint typecheck test  ## Everything CI runs, locally
 

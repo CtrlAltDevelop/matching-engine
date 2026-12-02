@@ -20,6 +20,6 @@ jobs:
     permissions:
       contents: read
     with:
-      python-version: "3.14"
+      python-version: "3.15"
       # The gateway extra carries fastapi, which the gateway tests import.
       install: uv sync --locked --all-extras

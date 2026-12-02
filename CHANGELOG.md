@@ -8,6 +8,28 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+## [0.2.2] — 2026-12-02
+
+### Changed
+
+- Require Python 3.15 for the package, linting, type checking and CI.
+- Refresh runtime and development dependencies: msgspec 0.23.0, fastapi
+  0.165.0, uvicorn 0.55.0, httpx2 2.16.2, hypothesis 6.170.24, ruff 0.17.6,
+  annotated-doc 0.0.7 and pydantic 2.14.4.
+- Upgrade the Pages workflow actions: checkout v7, configure-pages v6,
+  upload-pages-artifact v5 and deploy-pages v5.
+- Validate pull requests targeting `main` with tests, package builds and
+  Pages artifact builds.
+
+### Fixed
+
+- Include gateway dependencies when running type checks and tests through
+  `make`, so `make check` also works in a newly created virtual environment.
+- Build release artifacts on pull requests without requiring a version tag;
+  validate tags and publish to PyPI only on version-tag pushes.
+- Build Pages artifacts on pull requests without entering the protected
+  deployment environment; deploy the site only after a push to `main`.
+
 ## [0.2.1] — 2026-11-30
 
 ### Added
@@ -84,7 +106,8 @@ cannot read the previous release's files is a major version.
 - Golden, property-based, replay, crash (killed subprocess) and gateway tests;
   engine, recovery and end-to-end benchmarks.
 
-[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.1.0...v0.1.1

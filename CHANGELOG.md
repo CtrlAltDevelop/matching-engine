@@ -18,12 +18,17 @@ cannot read the previous release's files is a major version.
   annotated-doc 0.0.7 and pydantic 2.14.4.
 - Upgrade the Pages workflow actions: checkout v7, configure-pages v6,
   upload-pages-artifact v5 and deploy-pages v5.
-- Run CI, release and Pages workflows on pull requests targeting `main`.
+- Validate pull requests targeting `main` with tests, package builds and
+  Pages artifact builds.
 
 ### Fixed
 
 - Include gateway dependencies when running type checks and tests through
   `make`, so `make check` also works in a newly created virtual environment.
+- Build release artifacts on pull requests without requiring a version tag;
+  validate tags and publish to PyPI only on version-tag pushes.
+- Build Pages artifacts on pull requests without entering the protected
+  deployment environment; deploy the site only after a push to `main`.
 
 ## [0.2.1] — 2026-11-30
 

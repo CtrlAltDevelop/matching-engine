@@ -358,7 +358,7 @@
     <div class="section-head">
       <div class="kicker">order types &amp; rules</div>
       <h2>Every command produces an ordered event list</h2>
-      <p><code>order_accepted</code>, <code>trade</code>, <code>order_cancelled</code> (reason <code>user</code>, <code>unfilled</code> or <code>self_trade</code>), <code>order_rejected</code> — each carrying the command's <code>seq</code> and <code>ts</code>.</p>
+      <p><code>order_accepted</code>, <code>trade</code>, <code>order_cancelled</code> (reason <code>user</code>, <code>unfilled</code> or <code>self_trade</code>), <code>order_replaced</code>, <code>order_triggered</code>, <code>order_rejected</code> — each carrying the command's <code>seq</code> and <code>ts</code>.</p>
     </div>
     <table class="spec">
       <thead><tr><th>Feature</th><th>Behaviour</th></tr></thead>
@@ -368,6 +368,8 @@
         <tr><td>GTC / IOC / FOK</td><td>Rest / cancel unfilled / fill completely or reject with no trades</td></tr>
         <tr><td>Post-only</td><td>Rejected if it would take liquidity; must be GTC</td></tr>
         <tr><td>Self-trade prevention</td><td><code>cancel_taker</code> (default), <code>cancel_maker</code>, <code>cancel_both</code>, or <code>none</code></td></tr>
+        <tr><td>Stop / stop-limit</td><td><code>stop_price</code> parks the order off-book until the last trade price reaches it; cancellable while parked (<a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/docs/adr/0005-stop-orders-and-amend.md" target="_blank" rel="noopener">ADR 5</a>)</td></tr>
+        <tr><td>Amend</td><td><code>PATCH</code> a resting order's price and remaining size; shrinking at the same price keeps queue position, anything else re-queues</td></tr>
         <tr><td>Cancel</td><td>Owner only; cancelling a filled or unknown order is rejected</td></tr>
       </tbody>
     </table>
@@ -498,9 +500,10 @@ curl -s localhost:8000/markets/BTC-USDT/depth        <span class="cmt"># L2</spa
     <a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/docs/adr/0002-wal-format-and-fsync-policy.md" target="_blank" rel="noopener">ADR 2 · WAL &amp; fsync</a>
     <a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/docs/adr/0003-integer-ticks-and-lots.md" target="_blank" rel="noopener">ADR 3 · integer ticks</a>
     <a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/docs/adr/0004-python-first-with-a-rust-path.md" target="_blank" rel="noopener">ADR 4 · Rust path</a>
+    <a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/docs/adr/0005-stop-orders-and-amend.md" target="_blank" rel="noopener">ADR 5 · stop orders &amp; amend</a>
     <a href="https://pypi.org/project/matching-engine/" target="_blank" rel="noopener">PyPI</a>
   </div>
-  MIT licensed · © 2026 Mohammad Zarif ·
+  AGPL-3.0-only · © 2026 Mohammad Zarif ·
   <a href="https://github.com/CtrlAltDevelop/matching-engine" target="_blank" rel="noopener">github.com/CtrlAltDevelop/matching-engine</a>
 </footer>
 

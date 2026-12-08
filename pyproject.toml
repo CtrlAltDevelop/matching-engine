@@ -7,7 +7,7 @@ name = "matching-engine"
 version = "0.2.2"
 description = "A deterministic price-time priority matching engine with a checksummed write-ahead log, snapshots and a FastAPI gateway."
 readme = "README.md"
-license = "AGPL-3.0-only"
+license = "BSD-3-Clause"
 license-files = ["LICENSE"]
 authors = [{ name = "Mohammad Zarif" }]
 requires-python = ">=3.15"

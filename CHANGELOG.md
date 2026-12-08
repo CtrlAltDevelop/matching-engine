@@ -8,6 +8,12 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+## [0.2.3] — 2026-12-08
+
+### Changed
+
+- Relicense from AGPL-3.0-only to BSD-3-Clause.
+
 ## [0.2.2] — 2026-12-02
 
 ### Changed
@@ -106,7 +112,8 @@ cannot read the previous release's files is a major version.
 - Golden, property-based, replay, crash (killed subprocess) and gateway tests;
   engine, recovery and end-to-end benchmarks.
 
-[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.1.1...v0.2.0

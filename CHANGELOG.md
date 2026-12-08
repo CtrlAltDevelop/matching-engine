@@ -8,6 +8,10 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+### Changed
+
+- Relicense from AGPL-3.0-only to BSD-3-Clause.
+
 ## [0.2.2] — 2026-12-02
 
 ### Changed

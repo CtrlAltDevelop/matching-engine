@@ -7,7 +7,7 @@
 [![Typed: mypy strict](https://img.shields.io/badge/typed-mypy%20--strict-2a6db2 "Checked with mypy --strict")](pyproject.toml)
 ![FastAPI](https://img.shields.io/badge/fastapi-%E2%89%A50.115-009688)
 ![Docker](https://img.shields.io/badge/docker-compose-2496ED)
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg "AGPL-3.0 licensed")](LICENSE)
+[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg "BSD-3-Clause licensed")](LICENSE)
 [![last commit](https://img.shields.io/github/last-commit/CtrlAltDevelop/matching-engine)](https://github.com/CtrlAltDevelop/matching-engine/commits/main)
 
 A price-time priority order book that matches deterministically, survives a
@@ -297,4 +297,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Changes a
 
 ## License
 
-[AGPL-3.0-only](LICENSE) © 2026 Mohammad Zarif
+[BSD-3-Clause](LICENSE) © 2026 Mohammad Zarif

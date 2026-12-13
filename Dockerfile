@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 FROM python:3.15-slim AS build
-COPY --from=ghcr.io/astral-sh/uv:0.12 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13 /uv /usr/local/bin/uv
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 # Dependencies first, so a source change does not reinstall them.

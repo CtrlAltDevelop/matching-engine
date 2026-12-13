@@ -10,13 +10,16 @@ readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]
 authors = [{ name = "Mohammad Zarif" }]
-requires-python = ">=3.15"
+requires-python = ">=3.12"
 keywords = ["matching-engine", "order-book", "exchange", "trading", "write-ahead-log"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
     "Topic :: Office/Business :: Financial :: Investment",
     "Typing :: Typed",
@@ -61,7 +64,7 @@ packages = ["src/matching_engine"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py315"
+target-version = "py312"
 extend-exclude = ["data"]
 
 [tool.ruff.lint]
@@ -79,7 +82,7 @@ known-first-party = ["matching_engine"]
 
 [tool.mypy]
 strict = true
-python_version = "3.15"
+python_version = "3.12"
 files = ["src", "tests", "bench"]
 mypy_path = "src,tests,bench"
 explicit_package_bases = true

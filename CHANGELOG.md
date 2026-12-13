@@ -8,6 +8,14 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+### Changed
+
+- Support Python 3.12 or newer again; CI, the Docker image and local
+  development use 3.15.3.
+- Upgrade dependencies to their latest releases and raise the lower bounds to
+  match, including fastapi 0.168.0, uvicorn 0.56.0, hatchling 1.33.0 and the
+  uv 0.13 build image.
+
 ## [0.2.3] — 2026-12-08
 
 ### Changed

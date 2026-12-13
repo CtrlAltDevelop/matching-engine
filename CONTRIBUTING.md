@@ -7,7 +7,7 @@ uv sync --all-extras      # or: make install
 make check                # ruff, ruff format --check, mypy --strict, pytest
 ```
 
-Python 3.12 or newer. CI runs on 3.14.
+Python 3.12 or newer. CI runs on 3.15.3.
 
 ## Rules of the house
 

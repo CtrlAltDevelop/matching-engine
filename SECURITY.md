@@ -27,6 +27,26 @@ anywhere reachable from the internet, know that the gateway has:
   when full rather than growing without bound.
 - **No TLS.** Terminate it at a proxy.
 
+Some features widen what an unauthenticated caller can see or do. They are off
+unless configured:
+
+- `ME_ACCOUNT_API=1` adds a per-account execution feed, open-order and status
+  queries, and mass cancel. None of them authenticates the account: enabling it
+  lets any caller watch and cancel any account's orders.
+- `ME_ADMIN_TOKEN` adds the halt and cancel-only route, protected by that one
+  shared secret. It is compared in constant time, but sent in clear without a
+  TLS proxy, is not rate limited and leaves no record of who used it.
+
+Two things are always on and worth knowing:
+
+- A repeated `client_order_id` returns the first order's full answer to whoever
+  sends that account and id, even with `ME_ACCOUNT_API` off. Use unguessable
+  ids (a UUID).
+- `/metrics` shows per-market activity, without account data.
+
+`matching-engine export` prints every account's orders; treat its output like
+the data directory.
+
 The WAL and snapshot files are checksummed against corruption, not signed
 against tampering: anyone who can write to the data directory can rewrite
 history. Protect it with filesystem permissions.

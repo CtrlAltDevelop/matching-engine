@@ -121,7 +121,8 @@ is what makes it O(1).
 Every command produces an ordered list of events — `order_accepted`, `trade`,
 `order_cancelled` (reason `user`, `unfilled` or `self_trade`),
 `order_replaced`, `order_triggered`,
-`order_rejected` (with a reason) — each carrying the command's `seq` and `ts`.
+`order_rejected` (with a reason), `mode_changed` — each carrying the command's
+`seq` and `ts`.
 
 ## Quickstart
 
@@ -361,7 +362,8 @@ uv tool run py-spy record -o flame.svg -- python bench/bench_engine.py --orders 
 ## Known limitations
 
 - **No authentication, risk checks or balances**; see [SECURITY.md](SECURITY.md).
-  The `account` field is trusted as sent.
+  The `account` field is trusted as sent. The optional price band and size
+  limit are fat-finger guards, checked before sequencing, not risk management.
 - **All markets share one Python process and GIL.** They share no state, so
   this limits aggregate throughput, not correctness.
 - **Throughput is bounded by the HTTP stack**, not the engine; see the
@@ -382,6 +384,7 @@ uv tool run py-spy record -o flame.svg -- python bench/bench_engine.py --orders 
 3. [Integer ticks and lots instead of floats or Decimal](docs/adr/0003-integer-ticks-and-lots.md)
 4. [Python first, with a clean path to a Rust core](docs/adr/0004-python-first-with-a-rust-path.md)
 5. [Stop orders trigger on last trade price; amend keeps priority only when shrinking](docs/adr/0005-stop-orders-and-amend.md)
+6. [Client order ids, mass cancel and market modes live in the log](docs/adr/0006-client-ids-mass-cancel-and-modes-in-the-log.md)
 
 ## Contributing and security
 

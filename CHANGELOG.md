@@ -13,6 +13,9 @@ cannot read the previous release's files is a major version.
 - `client_order_id` on new orders: a retry returns the first answer instead of
   placing a second order. Stored as WAL record kind 5 and in snapshots; older
   releases cannot read a log that contains it.
+- Halt and cancel-only modes, set on `POST /admin/markets/{symbol}/mode`. Off
+  unless `ME_ADMIN_TOKEN` is set. Logged as WAL record kind 7, so a halt
+  survives a restart. `GET /markets` gains `mode`.
 - `matching-engine export`: the WAL, optionally with replayed events, as JSON
   lines. Read-only.
 - Recent public trades and candles, `GET /markets/{symbol}/trades` and

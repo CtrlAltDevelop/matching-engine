@@ -45,6 +45,12 @@ class SelfTradePrevention(StrEnum):
     CANCEL_BOTH = "cancel_both"  # cancel both
 
 
+class MarketMode(StrEnum):
+    OPEN = "open"
+    CANCEL_ONLY = "cancel_only"  # no new orders or amends
+    HALTED = "halted"  # nothing changes the book, cancels included
+
+
 class NewOrder(msgspec.Struct, frozen=True, gc=False, tag="new", omit_defaults=True):
     """Place an order. ``price`` is ignored (and must be 0) for market orders.
 
@@ -95,7 +101,13 @@ class CancelAll(msgspec.Struct, frozen=True, gc=False, tag="cancel_all"):
     account: int
 
 
-type Command = NewOrder | CancelOrder | ReplaceOrder | CancelAll
+class SetMode(msgspec.Struct, frozen=True, gc=False, tag="set_mode"):
+    """An operator changes what the market accepts. Logged, so it survives a restart."""
+
+    mode: MarketMode
+
+
+type Command = NewOrder | CancelOrder | ReplaceOrder | CancelAll | SetMode
 
 
 class SequencedCommand(msgspec.Struct, frozen=True, gc=False):

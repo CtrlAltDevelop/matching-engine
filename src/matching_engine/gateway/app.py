@@ -29,7 +29,7 @@ from matching_engine.events import (
     OrderReplaced,
     RejectReason,
 )
-from matching_engine.gateway import accounts, metrics
+from matching_engine.gateway import accounts, admin, metrics
 from matching_engine.gateway.config import Settings
 from matching_engine.gateway.deps import Symbol, market_or_404, socket_market, stream
 from matching_engine.gateway.history import MINUTE_NS
@@ -85,6 +85,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(router)
     if settings.account_api:
         app.include_router(accounts.router)
+    if settings.admin_token:
+        app.state.admin_token = settings.admin_token
+        app.include_router(admin.router)
     return app
 
 
@@ -141,6 +144,7 @@ async def list_markets(request: Request) -> list[MarketInfo]:
                 last_seq=worker.engine.last_seq,
                 best_bid=None if bid is None else spec.price(bid),
                 best_ask=None if ask is None else spec.price(ask),
+                mode=worker.engine.mode,
             )
         )
     return infos

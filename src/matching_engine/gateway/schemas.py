@@ -18,6 +18,7 @@ from matching_engine.book import Depth
 from matching_engine.domain import (
     MAX_CLIENT_ORDER_ID,
     MAX_INT64,
+    MarketMode,
     NewOrder,
     OrderType,
     ReplaceOrder,
@@ -189,6 +190,7 @@ class MarketInfo(BaseModel):
     last_seq: int
     best_bid: str | None
     best_ask: str | None
+    mode: MarketMode
 
 
 class DepthResponse(BaseModel):

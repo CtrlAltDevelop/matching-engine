@@ -181,6 +181,7 @@ usable snapshot have no `events`.
 | `ME_SUBSCRIBER_QUEUE` | `1000` | Messages buffered per subscriber before it is dropped |
 | `ME_PRICE_BAND_PCT` | off | Refuse (422) a limit price further than this percentage from the last trade (a stop-limit: from its stop price). Nothing is checked before the first trade, and market orders have no price to check |
 | `ME_MAX_ORDER_QTY` | off | `SYMBOL:QTY`, comma-separated: refuse (422) a larger order or amend |
+| `ME_ADMIN_TOKEN` | unset | Mounts the [admin route](#halt-and-cancel-only) behind this secret (16+ printable ASCII, no spaces) |
 | `ME_ACCOUNT_API` | `0` | `1` mounts the [account routes](#account-routes), which have **no authentication** |
 
 ## Client order ids
@@ -212,12 +213,34 @@ same stream. Every message after the snapshot has a `feed_seq` exactly one above
 the previous one (`seq` is the engine's and has gaps): on a gap, reconnect for a
 new snapshot. `feed_seq` restarts with the gateway.
 
+## Halt and cancel-only
+
+Off unless `ME_ADMIN_TOKEN` is set.
+
+```bash
+curl -s localhost:8000/admin/markets/BTC-USDT/mode \
+  -H "authorization: Bearer $ME_ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"mode": "halted"}'
+```
+
+`cancel_only` rejects new orders and amends (`cancel_only`); `halted` rejects
+cancels too (`market_halted`); `open` resumes. Rejections are ordinary 200
+responses with `"status": "rejected"`. The change is sequenced and logged, so
+commands queued ahead of it still run, and **the mode survives a restart**: a
+halted market stays halted until a token is configured and it is reopened.
+`GET /markets` and `me_market_mode` show the current mode. A market whose queue
+is full answers 503, to the admin route as well: retry.
+
+This token protects only the admin route. It is compared in constant time, but
+it is one shared secret, not authentication for the rest of the gateway.
+
 ## Metrics
 
 `GET /metrics` serves Prometheus text, one series per market: `me_commands_total`,
 `me_batches_total`, `me_trades_total`, `me_rejects_total`,
 `me_subscribers_dropped_total`, `me_last_seq`, `me_resting_orders`,
-`me_parked_stops`, `me_queue_depth`, `me_subscribers` and `me_market_failed`.
+`me_parked_stops`, `me_queue_depth`, `me_subscribers`, `me_market_mode` and
+`me_market_failed`.
 Counters start at zero with the process. It holds no account data and is always
 on; keep it off the public internet like the rest of the gateway.
 

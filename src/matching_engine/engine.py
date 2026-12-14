@@ -19,17 +19,21 @@ from matching_engine.domain import (
     MAX_INT64,
     CancelAll,
     CancelOrder,
+    Command,
+    MarketMode,
     NewOrder,
     OrderType,
     ReplaceOrder,
     SelfTradePrevention,
     SequencedCommand,
+    SetMode,
     Side,
     TimeInForce,
 )
 from matching_engine.events import (
     CancelReason,
     Event,
+    ModeChanged,
     OrderAccepted,
     OrderCancelled,
     OrderRejected,
@@ -73,16 +77,26 @@ class EngineState(msgspec.Struct, frozen=True):
     last_trade_price: int = 0  # 0: nothing has traded yet, so no stop can trigger
     stops: list[NewOrder] = []  # parked stop orders, in arrival order
     client_orders: list[ClientOrder] = []  # oldest first
+    mode: MarketMode = MarketMode.OPEN
 
 
 class MatchingEngine:
-    __slots__ = ("book", "client_orders", "last_seq", "last_trade_price", "next_trade_id", "stops")
+    __slots__ = (
+        "book",
+        "client_orders",
+        "last_seq",
+        "last_trade_price",
+        "mode",
+        "next_trade_id",
+        "stops",
+    )
 
     def __init__(self) -> None:
         self.book = OrderBook()
         self.last_seq = 0
         self.next_trade_id = 1
         self.last_trade_price = 0
+        self.mode = MarketMode.OPEN
         # Parked stops in arrival order (dict order), keyed by order id. Triggered in that
         # order. ponytail: every trade scans all stops, O(stops); index by stop price if
         # parked stops ever number in the thousands.
@@ -101,6 +115,7 @@ class MatchingEngine:
         engine.next_trade_id = state.next_trade_id
         engine.last_trade_price = state.last_trade_price
         engine.stops = {o.order_id: o for o in state.stops}
+        engine.mode = state.mode
         engine.client_orders.update(
             ((c.order.account, c.order.client_order_id), c) for c in state.client_orders
         )
@@ -117,6 +132,7 @@ class MatchingEngine:
             self.last_trade_price,
             list(self.stops.values()),
             list(self.client_orders.values()),
+            self.mode,
         )
 
     def state_hash(self) -> str:
@@ -149,6 +165,8 @@ class MatchingEngine:
             )
         if self.client_orders:  # skipped when empty, so older snapshots' hashes still match
             digest.update(msgspec.msgpack.encode(list(self.client_orders.values())))
+        if self.mode is not MarketMode.OPEN:
+            digest.update(self.mode.encode())
         return digest.hexdigest()
 
     def process(self, sc: SequencedCommand) -> list[Event]:
@@ -159,12 +177,16 @@ class MatchingEngine:
         self.last_seq = seq
         cmd = sc.command
         key = None
+        if type(cmd) is NewOrder and cmd.client_order_id:
+            key = (cmd.account, cmd.client_order_id)
+            if key in self.client_orders:
+                reason = RejectReason.DUPLICATE_CLIENT_ORDER_ID
+                return [OrderRejected(seq, sc.ts, cmd.order_id, cmd.account, reason)]
+        if self.mode is not MarketMode.OPEN:
+            refused = self._refused_by_mode(cmd, seq, sc.ts)
+            if refused is not None:
+                return [refused]
         if type(cmd) is NewOrder:
-            if cmd.client_order_id:
-                key = (cmd.account, cmd.client_order_id)
-                if key in self.client_orders:
-                    reason = RejectReason.DUPLICATE_CLIENT_ORDER_ID
-                    return [OrderRejected(seq, sc.ts, cmd.order_id, cmd.account, reason)]
             events = (
                 self._park_stop(cmd, seq, sc.ts)
                 if cmd.stop_price
@@ -174,6 +196,9 @@ class MatchingEngine:
             events = self._cancel(cmd, seq, sc.ts)
         elif type(cmd) is CancelAll:
             events = self._cancel_all(cmd, seq, sc.ts)
+        elif type(cmd) is SetMode:
+            self.mode = cmd.mode
+            events = [ModeChanged(seq, sc.ts, cmd.mode)]
         else:
             assert type(cmd) is ReplaceOrder
             events = self._replace(cmd, seq, sc.ts)
@@ -185,6 +210,19 @@ class MatchingEngine:
             if len(self.client_orders) > CLIENT_ID_WINDOW:
                 self.client_orders.popitem(last=False)
         return events
+
+    def _refused_by_mode(self, cmd: Command, seq: int, ts: int) -> OrderRejected | None:
+        """The rejection for a command the current mode does not allow, else ``None``."""
+        if isinstance(cmd, SetMode):
+            return None
+        if self.mode is MarketMode.HALTED:
+            reason = RejectReason.MARKET_HALTED
+        elif isinstance(cmd, CancelOrder | CancelAll):
+            return None
+        else:
+            reason = RejectReason.CANCEL_ONLY
+        order_id = 0 if isinstance(cmd, CancelAll) else cmd.order_id
+        return OrderRejected(seq, ts, order_id, cmd.account, reason)
 
     def _park_stop(self, o: NewOrder, seq: int, ts: int) -> list[Event]:
         reason = self._validate(o)

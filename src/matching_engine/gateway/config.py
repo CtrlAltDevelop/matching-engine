@@ -11,6 +11,7 @@ from pathlib import Path
 from matching_engine.market import MarketSpec
 
 DEFAULT_MARKETS = "BTC-USDT:0.01:0.00001,ETH-USDT:0.01:0.0001"
+MIN_TOKEN = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +27,16 @@ class Settings:
     account_api: bool = False  # per-account routes; there is no authentication behind them
     price_band_pct: Decimal | None = None  # how far a limit may be from the last trade
     max_order_qty: Mapping[str, Decimal] = field(default_factory=dict)  # per symbol
+    admin_token: str = field(default="", repr=False)  # empty: no admin route
+
+    def __post_init__(self) -> None:
+        token = self.admin_token
+        if token and not (len(token) >= MIN_TOKEN and token.isascii() and token.isprintable()):
+            raise ValueError(
+                f"ME_ADMIN_TOKEN: need at least {MIN_TOKEN} printable ASCII characters"
+            )
+        if " " in token:
+            raise ValueError("ME_ADMIN_TOKEN: must not contain spaces")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Settings:
@@ -47,6 +58,7 @@ class Settings:
             account_api=env.get("ME_ACCOUNT_API", "0").lower() in {"1", "true", "yes", "on"},
             price_band_pct=_band(env.get("ME_PRICE_BAND_PCT", "")),
             max_order_qty=_max_qty(env.get("ME_MAX_ORDER_QTY", "")),
+            admin_token=env.get("ME_ADMIN_TOKEN", ""),
         )
 
 

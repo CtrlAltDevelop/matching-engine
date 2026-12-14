@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from matching_engine.domain import Command, SequencedCommand
 from matching_engine.engine import MatchingEngine
 from matching_engine.events import Event, OrderRejected, Trade
-from matching_engine.gateway.history import ClosedOrders
+from matching_engine.gateway.history import ClosedOrders, TradeHistory
 from matching_engine.gateway.limits import Limits
 from matching_engine.gateway.marketdata import MarketDataHub
 from matching_engine.journal import Journal, RecoveryReport
@@ -75,6 +75,7 @@ class MarketWorker:
         self.hub = hub
         self.closed = ClosedOrders() if track_closed else None
         self.limits = limits or Limits()
+        self.history = TradeHistory()
         self._journal = journal
         self._sequencer = Sequencer(report.last_seq + 1, report.last_ts, clock)
         self._queue: asyncio.Queue[_Request | object] = asyncio.Queue(maxsize=queue_max)
@@ -180,6 +181,7 @@ class MarketWorker:
                 self.trades += 1
             elif type(event) is OrderRejected:
                 self.rejects += 1
+        self.history.record(published)
         if self.closed is not None:
             self.closed.record(published, self.engine)
         self.hub.publish(published, self.engine)

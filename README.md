@@ -180,6 +180,16 @@ alone decides: the rest of a retry's body is ignored. Each market remembers its
 newest 100,000 ids, in the WAL and snapshots, so retries survive a restart; an
 evicted id is treated as new.
 
+## Trades and candles
+
+`GET /markets/{symbol}/trades?limit=` returns the newest trades and
+`GET /markets/{symbol}/candles?interval=&limit=` returns OHLCV candles (`1m`,
+`5m`, `15m`, `1h`, `4h`, `1d`, aligned to UTC; intervals without trades are left
+out). Both are public and carry no accounts. **The history is in memory only and
+starts empty after a restart.** Each market keeps 10,000 trades and 10,080
+one-minute candles, so the oldest longer candle can be partial. The WAL is the
+durable record; see `export`.
+
 ## Incremental L2 feed
 
 `WS /markets/{symbol}/ws` pushes a full top-`n` depth whenever it changes. Add

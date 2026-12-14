@@ -141,6 +141,47 @@ class MassCancelResponse(BaseModel):
     events: list[dict[str, Any]]
 
 
+class PublicTrade(BaseModel):
+    trade_id: int
+    seq: int
+    ts: int
+    price: str
+    qty: str
+    taker_side: Side
+
+
+class TradesResponse(BaseModel):
+    symbol: str
+    trades: list[PublicTrade]
+
+
+Interval = Literal["1m", "5m", "15m", "1h", "4h", "1d"]
+INTERVAL_MINUTES: dict[Interval, int] = {
+    "1m": 1,
+    "5m": 5,
+    "15m": 15,
+    "1h": 60,
+    "4h": 240,
+    "1d": 1440,
+}
+
+
+class CandleView(BaseModel):
+    start_ts: int
+    open: str
+    high: str
+    low: str
+    close: str
+    volume: str
+    trades: int
+
+
+class CandlesResponse(BaseModel):
+    symbol: str
+    interval: Interval
+    candles: list[CandleView]
+
+
 class MarketInfo(BaseModel):
     symbol: str
     tick_size: str

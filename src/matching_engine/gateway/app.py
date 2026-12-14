@@ -32,18 +32,25 @@ from matching_engine.events import (
 from matching_engine.gateway import accounts, metrics
 from matching_engine.gateway.config import Settings
 from matching_engine.gateway.deps import Symbol, market_or_404, socket_market, stream
+from matching_engine.gateway.history import MINUTE_NS
 from matching_engine.gateway.limits import market_limits
 from matching_engine.gateway.marketdata import MarketDataHub
 from matching_engine.gateway.schemas import (
+    INTERVAL_MINUTES,
     BookOrder,
     BookResponse,
     CancelResponse,
+    CandlesResponse,
+    CandleView,
     DepthResponse,
+    Interval,
     MarketInfo,
     OrderRequest,
     OrderResponse,
+    PublicTrade,
     ReplaceRequest,
     ReplaceResponse,
+    TradesResponse,
     order_outcome,
     render_depth,
     render_event,
@@ -253,6 +260,57 @@ async def book(
         for e in itertools.islice(entries(side), limit)
     ]
     return BookResponse(symbol=spec.symbol, seq=worker.engine.last_seq, orders=orders)
+
+
+@router.get("/markets/{symbol}/trades")
+async def trades(
+    request: Request, symbol: Symbol, limit: Annotated[int, Query(ge=1, le=1_000)] = 100
+) -> TradesResponse:
+    """The newest trades since the gateway started, oldest first."""
+    worker = market_or_404(request, symbol)
+    spec = worker.spec
+    return TradesResponse(
+        symbol=spec.symbol,
+        trades=[
+            PublicTrade(
+                trade_id=t.trade_id,
+                seq=t.seq,
+                ts=t.ts,
+                price=spec.price(t.price),
+                qty=spec.qty(t.qty),
+                taker_side=t.taker_side,
+            )
+            for t in worker.history.recent(limit)
+        ],
+    )
+
+
+@router.get("/markets/{symbol}/candles")
+async def candles(
+    request: Request,
+    symbol: Symbol,
+    interval: Interval = "1m",
+    limit: Annotated[int, Query(ge=1, le=1_000)] = 100,
+) -> CandlesResponse:
+    """OHLCV since the gateway started, oldest first. Empty intervals are left out."""
+    worker = market_or_404(request, symbol)
+    spec = worker.spec
+    return CandlesResponse(
+        symbol=spec.symbol,
+        interval=interval,
+        candles=[
+            CandleView(
+                start_ts=c.start,
+                open=spec.price(c.open),
+                high=spec.price(c.high),
+                low=spec.price(c.low),
+                close=spec.price(c.close),
+                volume=spec.qty(c.volume),
+                trades=c.trades,
+            )
+            for c in worker.history.candles(INTERVAL_MINUTES[interval] * MINUTE_NS, limit)
+        ],
+    )
 
 
 @router.websocket("/markets/{symbol}/ws")

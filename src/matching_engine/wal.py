@@ -40,6 +40,7 @@ from typing import BinaryIO
 import msgspec
 
 from matching_engine.domain import (
+    MAX_CLIENT_ORDER_ID,
     CancelOrder,
     NewOrder,
     OrderType,
@@ -62,12 +63,15 @@ _CANCEL = struct.Struct("<BQqQQ")
 _REPLACE = struct.Struct("<BQqQQqq")
 # a NewOrder with a stop: the _NEW layout plus stop_price (kind 4 keeps old logs readable)
 _NEW_STOP = struct.Struct("<BQqQQBBBBqqq")
-_MAX_PAYLOAD = max(_NEW.size, _CANCEL.size, _REPLACE.size, _NEW_STOP.size)
+# a NewOrder with a client order id: the _NEW_STOP layout (stop_price may be 0), then the
+# id's ASCII bytes to the end of the payload
+_MAX_PAYLOAD = max(_NEW.size, _CANCEL.size, _REPLACE.size, _NEW_STOP.size + MAX_CLIENT_ORDER_ID)
 
 _KIND_NEW = 1
 _KIND_CANCEL = 2
 _KIND_REPLACE = 3
 _KIND_NEW_STOP = 4
+_KIND_NEW_CLIENT_ID = 5
 _FLAG_POST_ONLY = 0x01
 
 # Enum <-> byte code tables. Codes are positions in these tuples, so new
@@ -115,7 +119,13 @@ def encode(sc: SequencedCommand) -> bytes:
             cmd.price,
             cmd.qty,
         )
-        if cmd.stop_price:
+        if cmd.client_order_id:
+            client_id = cmd.client_order_id.encode("ascii")
+            if len(client_id) > MAX_CLIENT_ORDER_ID:
+                raise ValueError(f"client_order_id is longer than {MAX_CLIENT_ORDER_ID} bytes")
+            head = _NEW_STOP.pack(_KIND_NEW_CLIENT_ID, *fields, cmd.stop_price)
+            payload = head + client_id
+        elif cmd.stop_price:
             payload = _NEW_STOP.pack(_KIND_NEW_STOP, *fields, cmd.stop_price)
         else:
             payload = _NEW.pack(_KIND_NEW, *fields)
@@ -132,14 +142,22 @@ def encode(sc: SequencedCommand) -> bytes:
 
 def decode(payload: bytes) -> SequencedCommand:
     kind = payload[0]
-    if (kind == _KIND_NEW and len(payload) == _NEW.size) or (
-        kind == _KIND_NEW_STOP and len(payload) == _NEW_STOP.size
+    has_client_id = (
+        kind == _KIND_NEW_CLIENT_ID
+        and _NEW_STOP.size < len(payload) <= _NEW_STOP.size + MAX_CLIENT_ORDER_ID
+    )
+    if (
+        has_client_id
+        or (kind == _KIND_NEW and len(payload) == _NEW.size)
+        or (kind == _KIND_NEW_STOP and len(payload) == _NEW_STOP.size)
     ):
         stop_price = 0
-        if kind == _KIND_NEW_STOP:
+        client_id = ""
+        if kind != _KIND_NEW:
             _, seq, ts, oid, account, side, otype, tif_stp, flags, price, qty, stop_price = (
-                _NEW_STOP.unpack(payload)
+                _NEW_STOP.unpack_from(payload)
             )
+            client_id = payload[_NEW_STOP.size :].decode("ascii")
         else:
             _, seq, ts, oid, account, side, otype, tif_stp, flags, price, qty = _NEW.unpack(payload)
         command: NewOrder | CancelOrder | ReplaceOrder = NewOrder(
@@ -153,6 +171,7 @@ def decode(payload: bytes) -> SequencedCommand:
             bool(flags & _FLAG_POST_ONLY),
             _STPS[tif_stp >> 4],
             stop_price,
+            client_id,
         )
     elif kind == _KIND_CANCEL and len(payload) == _CANCEL.size:
         _, seq, ts, oid, account = _CANCEL.unpack(payload)

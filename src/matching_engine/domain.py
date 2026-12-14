@@ -17,6 +17,7 @@ import msgspec
 
 # Quantities and prices are packed as signed 64-bit integers in the WAL.
 MAX_INT64 = (1 << 63) - 1
+MAX_CLIENT_ORDER_ID = 36  # bytes; a UUID in text form
 
 
 class Side(StrEnum):
@@ -62,6 +63,7 @@ class NewOrder(msgspec.Struct, frozen=True, gc=False, tag="new", omit_defaults=T
     post_only: bool = False
     stp: SelfTradePrevention = SelfTradePrevention.CANCEL_TAKER
     stop_price: int = 0
+    client_order_id: str = ""  # the caller's idempotency key, unique per account
 
 
 class CancelOrder(msgspec.Struct, frozen=True, gc=False, tag="cancel"):

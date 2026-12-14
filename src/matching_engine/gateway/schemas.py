@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from matching_engine.book import Depth
 from matching_engine.domain import (
+    MAX_CLIENT_ORDER_ID,
     MAX_INT64,
     NewOrder,
     OrderType,
@@ -50,6 +51,12 @@ class OrderRequest(BaseModel):
         default=None, description="Makes this a stop order, triggered by the last trade price"
     )
 
+    client_order_id: str | None = Field(
+        default=None,
+        pattern=rf"^[A-Za-z0-9._:-]{{1,{MAX_CLIENT_ORDER_ID}}}$",
+        description="Idempotency key: a repeat from the same account returns the first answer",
+    )
+
     def to_command(self, spec: MarketSpec, order_id: int) -> NewOrder:
         """Convert to engine units. Raises ``ValueError`` for off-grid or missing values."""
         if self.type is OrderType.LIMIT:
@@ -73,6 +80,7 @@ class OrderRequest(BaseModel):
             self.post_only,
             self.self_trade_prevention,
             0 if self.stop_price is None else spec.to_ticks(self.stop_price),
+            self.client_order_id or "",
         )
 
 
@@ -102,6 +110,7 @@ class OrderResponse(BaseModel):
     status: OrderStatus
     filled_quantity: str
     events: list[dict[str, Any]]
+    duplicate: bool = False  # this answers an earlier order with the same client_order_id
 
 
 class CancelResponse(BaseModel):

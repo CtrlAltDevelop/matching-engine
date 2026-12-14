@@ -12,7 +12,13 @@ from fastapi import APIRouter, FastAPI, HTTPException, Path, Query, Request, Web
 
 from matching_engine import __version__
 from matching_engine.domain import MAX_INT64, CancelOrder, Side
-from matching_engine.events import OrderCancelled, OrderReplaced
+from matching_engine.events import (
+    Event,
+    OrderCancelled,
+    OrderRejected,
+    OrderReplaced,
+    RejectReason,
+)
 from matching_engine.gateway import accounts
 from matching_engine.gateway.config import Settings
 from matching_engine.gateway.deps import Symbol, market_or_404, socket_market, stream
@@ -128,13 +134,27 @@ async def place_order(request: Request, symbol: Symbol, body: OrderRequest) -> O
     except MarketUnavailableError as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
     order = msgspec.structs.replace(template, order_id=sc.seq)
+    seq, duplicate = sc.seq, False
+    if order.client_order_id and _repeats_a_client_id(events):
+        original = worker.engine.client_orders.get((order.account, order.client_order_id))
+        if original is not None:
+            order, events, duplicate = original.order, original.events, True
+            seq = events[0].seq
     outcome, filled = order_outcome(order, events)
     return OrderResponse(
         order_id=order.order_id,
-        seq=sc.seq,
+        seq=seq,
+        duplicate=duplicate,
         status=outcome,
         filled_quantity=worker.spec.qty(filled),
         events=[render_event(worker.spec, e) for e in events],
+    )
+
+
+def _repeats_a_client_id(events: list[Event]) -> bool:
+    first = events[0]
+    return (
+        isinstance(first, OrderRejected) and first.reason is RejectReason.DUPLICATE_CLIENT_ORDER_ID
     )
 
 

@@ -169,6 +169,15 @@ the state hash.
 | `ME_SUBSCRIBER_QUEUE` | `1000` | Messages buffered per subscriber before it is dropped |
 | `ME_ACCOUNT_API` | `0` | `1` mounts the [account routes](#account-routes), which have **no authentication** |
 
+## Client order ids
+
+Send `client_order_id` (1 to 36 of `A-Z a-z 0-9 . _ : -`) with a new order to
+make it safe to retry after a timeout or a crash. A repeat from the same account
+places nothing and returns the first answer with `"duplicate": true`. The id
+alone decides: the rest of a retry's body is ignored. Each market remembers its
+newest 100,000 ids, in the WAL and snapshots, so retries survive a restart; an
+evicted id is treated as new.
+
 ## Account routes
 
 Off by default. **The gateway has no authentication**: with
@@ -268,7 +277,6 @@ uv tool run py-spy record -o flame.svg -- python bench/bench_engine.py --orders 
   become the acceptance tests: same WAL in, same events and hash out.
 - **A process per market**, fed over a ring buffer or shared-memory queue, so
   markets stop sharing one GIL (or run on a free-threaded interpreter).
-- **Client order ids** for idempotent retries after a timeout.
 - **Stop and stop-limit orders**, and amend (price/quantity) with defined
   priority rules.
 - **Ledger integration:** place a hold before sequencing and settle on

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import struct
+from collections import OrderedDict
 
 import msgspec
 
@@ -45,11 +46,21 @@ _HASH_COUNTERS = struct.Struct("<QQq")
 _HASH_ORDER = struct.Struct("<QQ?qq")
 _TIF_ORDER = tuple(TimeInForce)
 _STP_ORDER = tuple(SelfTradePrevention)
+# How many client order ids a market remembers, oldest dropped first. Replay depends on it,
+# so it is part of the log format, not a setting.
+CLIENT_ID_WINDOW = 100_000
 _HASH_STOP = struct.Struct("<QQ?qqqBBB")
 
 
 class SequenceError(ValueError):
     """A command arrived with a sequence number that is not the next one."""
+
+
+class ClientOrder(msgspec.Struct, frozen=True):
+    """What a client order id first did, so a retry can be given the same answer."""
+
+    order: NewOrder
+    events: list[Event]
 
 
 class EngineState(msgspec.Struct, frozen=True):
@@ -60,10 +71,11 @@ class EngineState(msgspec.Struct, frozen=True):
     orders: list[BookEntry]
     last_trade_price: int = 0  # 0: nothing has traded yet, so no stop can trigger
     stops: list[NewOrder] = []  # parked stop orders, in arrival order
+    client_orders: list[ClientOrder] = []  # oldest first
 
 
 class MatchingEngine:
-    __slots__ = ("book", "last_seq", "last_trade_price", "next_trade_id", "stops")
+    __slots__ = ("book", "client_orders", "last_seq", "last_trade_price", "next_trade_id", "stops")
 
     def __init__(self) -> None:
         self.book = OrderBook()
@@ -74,6 +86,7 @@ class MatchingEngine:
         # order. ponytail: every trade scans all stops, O(stops); index by stop price if
         # parked stops ever number in the thousands.
         self.stops: dict[int, NewOrder] = {}
+        self.client_orders: OrderedDict[tuple[int, str], ClientOrder] = OrderedDict()
 
     @classmethod
     def restore(cls, state: EngineState) -> MatchingEngine:
@@ -87,6 +100,9 @@ class MatchingEngine:
         engine.next_trade_id = state.next_trade_id
         engine.last_trade_price = state.last_trade_price
         engine.stops = {o.order_id: o for o in state.stops}
+        engine.client_orders.update(
+            ((c.order.account, c.order.client_order_id), c) for c in state.client_orders
+        )
         add = engine.book.add
         for e in state.orders:
             add(RestingOrder(e.order_id, e.account, e.side, e.price, e.qty))
@@ -99,6 +115,7 @@ class MatchingEngine:
             list(self.book.entries()),
             self.last_trade_price,
             list(self.stops.values()),
+            list(self.client_orders.values()),
         )
 
     def state_hash(self) -> str:
@@ -129,6 +146,8 @@ class MatchingEngine:
                     _STP_ORDER.index(o.stp),
                 )
             )
+        if self.client_orders:  # skipped when empty, so older snapshots' hashes still match
+            digest.update(msgspec.msgpack.encode(list(self.client_orders.values())))
         return digest.hexdigest()
 
     def process(self, sc: SequencedCommand) -> list[Event]:
@@ -138,7 +157,13 @@ class MatchingEngine:
             raise SequenceError(f"seq {seq} is not after {self.last_seq}")
         self.last_seq = seq
         cmd = sc.command
+        key = None
         if type(cmd) is NewOrder:
+            if cmd.client_order_id:
+                key = (cmd.account, cmd.client_order_id)
+                if key in self.client_orders:
+                    reason = RejectReason.DUPLICATE_CLIENT_ORDER_ID
+                    return [OrderRejected(seq, sc.ts, cmd.order_id, cmd.account, reason)]
             events = (
                 self._park_stop(cmd, seq, sc.ts)
                 if cmd.stop_price
@@ -151,6 +176,11 @@ class MatchingEngine:
             events = self._replace(cmd, seq, sc.ts)
         if self.stops:
             self._trigger_stops(events, seq, sc.ts)
+        if key is not None:
+            assert type(cmd) is NewOrder
+            self.client_orders[key] = ClientOrder(cmd, list(events))
+            if len(self.client_orders) > CLIENT_ID_WINDOW:
+                self.client_orders.popitem(last=False)
         return events
 
     def _park_stop(self, o: NewOrder, seq: int, ts: int) -> list[Event]:

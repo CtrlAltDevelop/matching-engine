@@ -24,6 +24,7 @@ class RejectReason(StrEnum):
     POST_ONLY_WOULD_CROSS = "post_only_would_cross"
     UNKNOWN_ORDER = "unknown_order"
     NOT_ORDER_OWNER = "not_order_owner"
+    DUPLICATE_CLIENT_ORDER_ID = "duplicate_client_order_id"
 
 
 class CancelReason(StrEnum):

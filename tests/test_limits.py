@@ -98,3 +98,16 @@ def test_a_retry_is_answered_even_after_the_price_moved_away(client: TestClient)
     trade_at_100(client)
 
     assert order(client, **body).json()["duplicate"] is True
+
+
+def test_an_order_can_be_shrunk_after_the_market_left_its_price_behind(
+    client: TestClient,
+) -> None:
+    order(client, account=3, side="buy", price="50", quantity="2")
+    trade_at_100(client)
+
+    amend = client.patch(
+        "/markets/BTC-USDT/orders/1", params={"account": 3}, json={"price": "50", "quantity": "1"}
+    )
+
+    assert amend.json()["status"] == "replaced"

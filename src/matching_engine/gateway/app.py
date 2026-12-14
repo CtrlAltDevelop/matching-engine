@@ -225,7 +225,10 @@ async def replace_order(
     worker = market_or_404(request, symbol)
     try:
         command = body.to_command(worker.spec, order_id, account)
-        worker.limits.check(command.qty, command.price, worker.engine.last_trade_price)
+        # An amend that keeps its price (to shrink it, say) is not a new price to check.
+        resting = worker.engine.book.orders.get(order_id)
+        price = 0 if resting is not None and resting.price == command.price else command.price
+        worker.limits.check(command.qty, price, worker.engine.last_trade_price)
     except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     try:
@@ -329,7 +332,7 @@ async def feed(ws: WebSocket, symbol: str, feed: str = "depth") -> None:
     hub = worker.hub
     subscribe = {"depth": hub.subscribe, "incremental": hub.subscribe_incremental}.get(feed)
     if subscribe is None:
-        await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason=f"unknown feed {feed!r}"[:120])
+        await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="unknown feed")
         return
     await ws.accept()
     subscriber, snapshot = subscribe(worker.engine)

@@ -13,6 +13,8 @@ cannot read the previous release's files is a major version.
 - `client_order_id` on new orders: a retry returns the first answer instead of
   placing a second order. Stored as WAL record kind 5 and in snapshots; older
   releases cannot read a log that contains it.
+- Open-orders and order-status queries, parked stops included
+  (`ME_ACCOUNT_API=1`).
 - Account execution feed, `WS /markets/{symbol}/accounts/{account}/ws`: fills
   and triggered stops. Off unless `ME_ACCOUNT_API=1`.
 

@@ -188,6 +188,11 @@ account they may use.
 - `WS /markets/{symbol}/accounts/{account}/ws`: a `subscribed` greeting, then
   that account's `fill` and `order_triggered` messages. Live only; nothing is
   replayed after a reconnect.
+- `GET /markets/{symbol}/orders?account=`: open orders, parked stops included.
+- `GET /markets/{symbol}/orders/{order_id}?account=`: `resting`, `pending`,
+  `filled`, `cancelled` or `rejected`. Open orders are read from the engine and
+  survive restarts. How an order ended is kept in memory only, for the newest
+  10,000 closed orders per market; after that, or after a restart, it is a 404.
 
 ## Tests
 

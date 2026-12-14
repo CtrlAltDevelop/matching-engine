@@ -120,6 +120,21 @@ class CancelResponse(BaseModel):
     events: list[dict[str, Any]]
 
 
+class OrderState(BaseModel):
+    order_id: int
+    status: Literal["resting", "pending", "filled", "cancelled", "rejected"]
+    side: Side | None = None  # side and prices are only known while the order is open
+    price: str | None = None
+    stop_price: str | None = None
+    quantity: str  # open quantity; for a closed order, what was left unfilled
+
+
+class OpenOrdersResponse(BaseModel):
+    symbol: str
+    seq: int
+    orders: list[OrderState]
+
+
 class MarketInfo(BaseModel):
     symbol: str
     tick_size: str

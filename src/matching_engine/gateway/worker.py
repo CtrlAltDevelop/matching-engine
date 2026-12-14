@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from matching_engine.domain import Command, SequencedCommand
 from matching_engine.engine import MatchingEngine
 from matching_engine.events import Event
+from matching_engine.gateway.history import ClosedOrders
 from matching_engine.gateway.marketdata import MarketDataHub
 from matching_engine.journal import Journal, RecoveryReport
 from matching_engine.market import MarketSpec
@@ -65,10 +66,12 @@ class MarketWorker:
         queue_max: int,
         snapshot_every: int,
         clock: Callable[[], int] = time.time_ns,
+        track_closed: bool = False,
     ) -> None:
         self.spec = spec
         self.engine = engine
         self.hub = hub
+        self.closed = ClosedOrders() if track_closed else None
         self._journal = journal
         self._sequencer = Sequencer(report.last_seq + 1, report.last_ts, clock)
         self._queue: asyncio.Queue[_Request | object] = asyncio.Queue(maxsize=queue_max)
@@ -158,6 +161,8 @@ class MarketWorker:
             published += events
             if not request.future.done():  # the caller may have disconnected
                 request.future.set_result((sc, events))
+        if self.closed is not None:
+            self.closed.record(published, self.engine)
         self.hub.publish(published, self.engine)
         self._since_snapshot += len(batch)
 

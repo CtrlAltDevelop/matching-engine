@@ -88,6 +88,7 @@ def open_markets(settings: Settings) -> dict[str, MarketWorker]:
             batch_max=settings.batch_max,
             queue_max=settings.queue_max,
             snapshot_every=settings.snapshot_every,
+            track_closed=settings.account_api,
         )
     return workers
 

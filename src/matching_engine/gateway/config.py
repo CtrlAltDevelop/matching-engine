@@ -22,6 +22,7 @@ class Settings:
     snapshot_every: int = 100_000  # commands between checkpoints
     depth_levels: int = 20  # L2 levels pushed to WebSocket subscribers
     subscriber_queue: int = 1_000  # messages buffered per subscriber before it is dropped
+    account_api: bool = False  # per-account routes; there is no authentication behind them
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Settings:
@@ -40,4 +41,5 @@ class Settings:
             snapshot_every=int(env.get("ME_SNAPSHOT_EVERY", defaults.snapshot_every)),
             depth_levels=int(env.get("ME_DEPTH_LEVELS", defaults.depth_levels)),
             subscriber_queue=int(env.get("ME_SUBSCRIBER_QUEUE", defaults.subscriber_queue)),
+            account_api=env.get("ME_ACCOUNT_API", "0").lower() in {"1", "true", "yes", "on"},
         )

@@ -167,6 +167,18 @@ the state hash.
 | `ME_SNAPSHOT_EVERY` | `100000` | Commands between checkpoints |
 | `ME_DEPTH_LEVELS` | `20` | L2 levels pushed over WebSocket |
 | `ME_SUBSCRIBER_QUEUE` | `1000` | Messages buffered per subscriber before it is dropped |
+| `ME_ACCOUNT_API` | `0` | `1` mounts the [account routes](#account-routes), which have **no authentication** |
+
+## Account routes
+
+Off by default. **The gateway has no authentication**: with
+`ME_ACCOUNT_API=1`, anyone who can reach it can read and act on any account.
+Enable it only behind something that authenticates the caller and checks which
+account they may use.
+
+- `WS /markets/{symbol}/accounts/{account}/ws`: a `subscribed` greeting, then
+  that account's `fill` and `order_triggered` messages. Live only; nothing is
+  replayed after a reconnect.
 
 ## Tests
 

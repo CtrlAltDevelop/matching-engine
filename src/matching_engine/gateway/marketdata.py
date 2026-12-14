@@ -1,4 +1,4 @@
-"""Public market data fan-out: trades and L2 depth for WebSocket subscribers.
+"""WebSocket fan-out: public trades and L2 depth, and per-account executions.
 
 The matching loop must never wait for a reader. Each subscriber gets a
 bounded queue; publishing is ``put_nowait``, and a subscriber whose queue is
@@ -19,8 +19,9 @@ from collections.abc import Iterable
 import msgspec
 
 from matching_engine.book import Depth, DepthLevel
+from matching_engine.domain import Side
 from matching_engine.engine import MatchingEngine
-from matching_engine.events import Event, Trade
+from matching_engine.events import Event, OrderTriggered, Trade
 from matching_engine.market import MarketSpec
 
 
@@ -38,6 +39,7 @@ class MarketDataHub:
         self._depth_levels = depth_levels
         self._subscriber_queue = subscriber_queue
         self._subscribers: set[Subscriber] = set()
+        self._accounts: dict[int, set[Subscriber]] = {}
         self._last_depth: Depth | None = None
         self.dropped = 0  # subscribers disconnected for falling behind
 
@@ -49,11 +51,30 @@ class MarketDataHub:
         self._last_depth = depth
         return subscriber, self._depth_message(engine.last_seq, depth)
 
+    def subscribe_account(self, account: int, engine: MatchingEngine) -> tuple[Subscriber, str]:
+        """Register for one account's executions; return the greeting to send first."""
+        subscriber = Subscriber(self._subscriber_queue)
+        self._accounts.setdefault(account, set()).add(subscriber)
+        hello = {
+            "type": "subscribed",
+            "symbol": self.spec.symbol,
+            "account": account,
+            "seq": engine.last_seq,
+        }
+        return subscriber, msgspec.json.encode(hello).decode()
+
     def unsubscribe(self, subscriber: Subscriber) -> None:
         self._subscribers.discard(subscriber)
+        for account, group in list(self._accounts.items()):
+            group.discard(subscriber)
+            if not group:
+                del self._accounts[account]
 
     def publish(self, events: Iterable[Event], engine: MatchingEngine) -> None:
-        """Push one batch's trades, then the new depth if it changed."""
+        """Push one batch's executions and trades, then the new depth if it changed."""
+        if self._accounts:
+            events = list(events)
+            self._publish_accounts(events)
         if not self._subscribers:
             return
         spec = self.spec
@@ -75,6 +96,37 @@ class MarketDataHub:
             self._last_depth = depth
             self._broadcast(self._depth_message(engine.last_seq, depth))
 
+    def _publish_accounts(self, events: list[Event]) -> None:
+        spec = self.spec
+        for e in events:
+            if type(e) is OrderTriggered:
+                self._notify(e.account, "order_triggered", e.seq, e.ts, {"order_id": e.order_id})
+            elif type(e) is Trade:
+                maker_side = Side.SELL if e.taker_side is Side.BUY else Side.BUY
+                for account, order_id, side, liquidity, remaining in (
+                    (e.maker_account, e.maker_order_id, maker_side, "maker", e.maker_remaining),
+                    (e.taker_account, e.taker_order_id, e.taker_side, "taker", e.taker_remaining),
+                ):
+                    fill = {
+                        "trade_id": e.trade_id,
+                        "order_id": order_id,
+                        "side": side,
+                        "liquidity": liquidity,
+                        "price": spec.price(e.price),
+                        "qty": spec.qty(e.qty),
+                        "remaining": spec.qty(remaining),
+                    }
+                    self._notify(account, "fill", e.seq, e.ts, fill)
+
+    def _notify(self, account: int, kind: str, seq: int, ts: int, body: dict[str, object]) -> None:
+        group = self._accounts.get(account)
+        if not group:
+            return
+        head = {"type": kind, "symbol": self.spec.symbol, "account": account, "seq": seq, "ts": ts}
+        message = msgspec.json.encode(head | body).decode()
+        for subscriber in list(group):
+            self._send(subscriber, message)
+
     def _depth_message(self, seq: int, depth: Depth) -> str:
         spec = self.spec
 
@@ -92,13 +144,15 @@ class MarketDataHub:
 
     def _broadcast(self, message: str) -> None:
         for subscriber in list(self._subscribers):
-            queue = subscriber.queue
-            if queue.qsize() >= self._subscriber_queue:
-                self._drop(subscriber)
-            else:
-                queue.put_nowait(message)
+            self._send(subscriber, message)
+
+    def _send(self, subscriber: Subscriber, message: str) -> None:
+        if subscriber.queue.qsize() >= self._subscriber_queue:
+            self._drop(subscriber)
+        else:
+            subscriber.queue.put_nowait(message)
 
     def _drop(self, subscriber: Subscriber) -> None:
-        self._subscribers.discard(subscriber)
+        self.unsubscribe(subscriber)
         self.dropped += 1
         subscriber.queue.put_nowait(None)  # the spare slot reserved for exactly this

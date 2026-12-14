@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import itertools
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -14,8 +13,10 @@ from fastapi import APIRouter, FastAPI, HTTPException, Path, Query, Request, Web
 from matching_engine import __version__
 from matching_engine.domain import MAX_INT64, CancelOrder, Side
 from matching_engine.events import OrderCancelled, OrderReplaced
+from matching_engine.gateway import accounts
 from matching_engine.gateway.config import Settings
-from matching_engine.gateway.marketdata import MarketDataHub, Subscriber
+from matching_engine.gateway.deps import Symbol, market_or_404, socket_market, stream
+from matching_engine.gateway.marketdata import MarketDataHub
 from matching_engine.gateway.schemas import (
     BookOrder,
     BookResponse,
@@ -32,8 +33,6 @@ from matching_engine.gateway.schemas import (
 )
 from matching_engine.gateway.worker import MarketUnavailableError, MarketWorker
 from matching_engine.journal import Journal
-
-Symbol = Annotated[str, Path(description="Market symbol, e.g. BTC-USDT")]
 
 router = APIRouter()
 
@@ -60,6 +59,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.include_router(router)
+    if settings.account_api:
+        app.include_router(accounts.router)
     return app
 
 
@@ -83,13 +84,6 @@ def open_markets(settings: Settings) -> dict[str, MarketWorker]:
             snapshot_every=settings.snapshot_every,
         )
     return workers
-
-
-def _market(request: Request, symbol: str) -> MarketWorker:
-    worker: MarketWorker | None = request.app.state.workers.get(symbol)
-    if worker is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"unknown market {symbol}")
-    return worker
 
 
 @router.get("/healthz")
@@ -121,7 +115,7 @@ async def list_markets(request: Request) -> list[MarketInfo]:
 
 @router.post("/markets/{symbol}/orders")
 async def place_order(request: Request, symbol: Symbol, body: OrderRequest) -> OrderResponse:
-    worker = _market(request, symbol)
+    worker = market_or_404(request, symbol)
     try:
         template = body.to_command(worker.spec, order_id=0)
     except ValueError as exc:
@@ -151,7 +145,7 @@ async def cancel_order(
     order_id: Annotated[int, Path(ge=1, le=MAX_INT64)],
     account: Annotated[int, Query(ge=1, le=MAX_INT64)],
 ) -> CancelResponse:
-    worker = _market(request, symbol)
+    worker = market_or_404(request, symbol)
     try:
         sc, events = await worker.submit(lambda _seq: CancelOrder(order_id, account))
     except MarketUnavailableError as exc:
@@ -173,7 +167,7 @@ async def replace_order(
     account: Annotated[int, Query(ge=1, le=MAX_INT64)],
     body: ReplaceRequest,
 ) -> ReplaceResponse:
-    worker = _market(request, symbol)
+    worker = market_or_404(request, symbol)
     try:
         command = body.to_command(worker.spec, order_id, account)
     except ValueError as exc:
@@ -195,7 +189,7 @@ async def replace_order(
 async def depth(
     request: Request, symbol: Symbol, levels: Annotated[int, Query(ge=1, le=1_000)] = 20
 ) -> DepthResponse:
-    worker = _market(request, symbol)
+    worker = market_or_404(request, symbol)
     return render_depth(worker.spec, worker.engine.last_seq, worker.engine.book.depth(levels))
 
 
@@ -204,7 +198,7 @@ async def book(
     request: Request, symbol: Symbol, limit: Annotated[int, Query(ge=1, le=10_000)] = 1_000
 ) -> BookResponse:
     """L3: resting orders in priority order, up to ``limit`` per side. Accounts stay private."""
-    worker = _market(request, symbol)
+    worker = market_or_404(request, symbol)
     spec, entries = worker.spec, worker.engine.book.entries
     orders = [
         BookOrder(
@@ -219,37 +213,12 @@ async def book(
 @router.websocket("/markets/{symbol}/ws")
 async def feed(ws: WebSocket, symbol: str) -> None:
     """Depth snapshot on connect, then trades and depth changes as they happen."""
-    worker: MarketWorker | None = ws.app.state.workers.get(symbol)
+    worker = await socket_market(ws, symbol)
     if worker is None:
-        await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason=f"unknown market {symbol}")
         return
     await ws.accept()
     subscriber, snapshot = worker.hub.subscribe(worker.engine)
     try:
-        await ws.send_text(snapshot)
-        tasks = {
-            asyncio.create_task(_pump(ws, subscriber)),
-            asyncio.create_task(_wait_for_disconnect(ws)),
-        }
-        try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            # Runs on shutdown cancellation too, so neither task outlives the socket.
-            for task in tasks:
-                if not task.cancel():  # already finished: reap a dead socket's send error
-                    task.exception()
+        await stream(ws, subscriber, snapshot)
     finally:
         worker.hub.unsubscribe(subscriber)
-
-
-async def _pump(ws: WebSocket, subscriber: Subscriber) -> None:
-    while (message := await subscriber.queue.get()) is not None:
-        await ws.send_text(message)
-    # The hub dropped us for falling behind: say so, and let the client resync.
-    await ws.close(code=status.WS_1013_TRY_AGAIN_LATER, reason="subscriber too slow")
-
-
-async def _wait_for_disconnect(ws: WebSocket) -> None:
-    """The feed is one-way; anything the client sends is ignored until it leaves."""
-    while (await ws.receive())["type"] != "websocket.disconnect":
-        pass

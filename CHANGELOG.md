@@ -8,6 +8,11 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+### Added
+
+- Account execution feed, `WS /markets/{symbol}/accounts/{account}/ws`: fills
+  and triggered stops. Off unless `ME_ACCOUNT_API=1`.
+
 ### Changed
 
 - Support Python 3.12 or newer again; CI, the Docker image and local

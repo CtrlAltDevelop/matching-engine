@@ -180,6 +180,15 @@ alone decides: the rest of a retry's body is ignored. Each market remembers its
 newest 100,000 ids, in the WAL and snapshots, so retries survive a restart; an
 evicted id is treated as new.
 
+## Metrics
+
+`GET /metrics` serves Prometheus text, one series per market: `me_commands_total`,
+`me_batches_total`, `me_trades_total`, `me_rejects_total`,
+`me_subscribers_dropped_total`, `me_last_seq`, `me_resting_orders`,
+`me_parked_stops`, `me_queue_depth`, `me_subscribers` and `me_market_failed`.
+Counters start at zero with the process. It holds no account data and is always
+on; keep it off the public internet like the rest of the gateway.
+
 ## Account routes
 
 Off by default. **The gateway has no authentication**: with

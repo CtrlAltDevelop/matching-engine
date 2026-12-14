@@ -43,6 +43,10 @@ class MarketDataHub:
         self._last_depth: Depth | None = None
         self.dropped = 0  # subscribers disconnected for falling behind
 
+    @property
+    def subscribers(self) -> int:
+        return len(self._subscribers) + sum(len(group) for group in self._accounts.values())
+
     def subscribe(self, engine: MatchingEngine) -> tuple[Subscriber, str]:
         """Register a subscriber and return the depth snapshot to send it first."""
         subscriber = Subscriber(self._subscriber_queue)

@@ -8,7 +8,17 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 import msgspec
-from fastapi import APIRouter, FastAPI, HTTPException, Path, Query, Request, WebSocket, status
+from fastapi import (
+    APIRouter,
+    FastAPI,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    status,
+)
 
 from matching_engine import __version__
 from matching_engine.domain import MAX_INT64, CancelOrder, Side
@@ -19,7 +29,7 @@ from matching_engine.events import (
     OrderReplaced,
     RejectReason,
 )
-from matching_engine.gateway import accounts
+from matching_engine.gateway import accounts, metrics
 from matching_engine.gateway.config import Settings
 from matching_engine.gateway.deps import Symbol, market_or_404, socket_market, stream
 from matching_engine.gateway.limits import market_limits
@@ -102,6 +112,12 @@ async def health(request: Request) -> dict[str, str]:
     if failed:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"failed: {failed}")
     return {"status": "ok"}
+
+
+@router.get("/metrics")
+async def prometheus(request: Request) -> Response:
+    body = metrics.render(request.app.state.workers.values())
+    return Response(body, headers={"content-type": metrics.CONTENT_TYPE})
 
 
 @router.get("/markets")

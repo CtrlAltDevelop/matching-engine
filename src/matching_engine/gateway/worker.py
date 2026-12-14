@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 
 from matching_engine.domain import Command, SequencedCommand
 from matching_engine.engine import MatchingEngine
-from matching_engine.events import Event
+from matching_engine.events import Event, OrderRejected, Trade
 from matching_engine.gateway.history import ClosedOrders
 from matching_engine.gateway.limits import Limits
 from matching_engine.gateway.marketdata import MarketDataHub
@@ -84,6 +84,15 @@ class MarketWorker:
         self._task: asyncio.Task[None] | None = None
         self._accepting = False
         self.failure: BaseException | None = None
+        # Counted since this process started, for /metrics.
+        self.commands = 0
+        self.batches = 0
+        self.trades = 0
+        self.rejects = 0
+
+    @property
+    def queue_depth(self) -> int:
+        return self._queue.qsize()
 
     def start(self) -> None:
         self._journal.open(self._sequencer.next_seq)
@@ -164,6 +173,13 @@ class MarketWorker:
             published += events
             if not request.future.done():  # the caller may have disconnected
                 request.future.set_result((sc, events))
+        self.commands += len(batch)
+        self.batches += 1
+        for event in published:
+            if type(event) is Trade:
+                self.trades += 1
+            elif type(event) is OrderRejected:
+                self.rejects += 1
         if self.closed is not None:
             self.closed.record(published, self.engine)
         self.hub.publish(published, self.engine)

@@ -256,13 +256,21 @@ async def book(
 
 
 @router.websocket("/markets/{symbol}/ws")
-async def feed(ws: WebSocket, symbol: str) -> None:
-    """Depth snapshot on connect, then trades and depth changes as they happen."""
+async def feed(ws: WebSocket, symbol: str, feed: str = "depth") -> None:
+    """Depth snapshot on connect, then trades and depth changes as they happen.
+
+    ``?feed=incremental`` sends changed levels only, numbered by ``feed_seq``.
+    """
     worker = await socket_market(ws, symbol)
     if worker is None:
         return
+    hub = worker.hub
+    subscribe = {"depth": hub.subscribe, "incremental": hub.subscribe_incremental}.get(feed)
+    if subscribe is None:
+        await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason=f"unknown feed {feed!r}"[:120])
+        return
     await ws.accept()
-    subscriber, snapshot = worker.hub.subscribe(worker.engine)
+    subscriber, snapshot = subscribe(worker.engine)
     try:
         await stream(ws, subscriber, snapshot)
     finally:

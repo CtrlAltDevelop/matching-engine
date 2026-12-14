@@ -6,9 +6,11 @@ full is disconnected rather than allowed to slow the market down or grow
 memory without bound. A client that reconnects gets a fresh depth snapshot,
 which is always a correct place to resume from.
 
-Depth is pushed as a full top-``n`` snapshot after any batch that changed it.
-That costs more bandwidth than incremental deltas, but a client can never
-apply one out of order or miss one and drift.
+By default depth is pushed as a full top-``n`` snapshot after any batch that
+changed it. That costs more bandwidth than deltas, but a client can never apply
+one out of order or miss one and drift. A client that asks for the incremental
+feed gets one snapshot, then only the levels that changed, every message
+numbered by ``feed_seq`` with no gaps so that a miss is detectable.
 """
 
 from __future__ import annotations
@@ -33,6 +35,14 @@ class Subscriber:
         self.queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize + 1)
 
 
+# one side of the top-n book as last sent to incremental subscribers: price -> (qty, orders)
+type _Levels = dict[int, tuple[int, int]]
+
+
+def _levels(levels: list[DepthLevel]) -> _Levels:
+    return {lvl.price: (lvl.qty, lvl.orders) for lvl in levels}
+
+
 class MarketDataHub:
     def __init__(self, spec: MarketSpec, *, depth_levels: int, subscriber_queue: int) -> None:
         self.spec = spec
@@ -40,12 +50,16 @@ class MarketDataHub:
         self._subscriber_queue = subscriber_queue
         self._subscribers: set[Subscriber] = set()
         self._accounts: dict[int, set[Subscriber]] = {}
+        self._incremental: set[Subscriber] = set()
+        self._feed_seq = 0
+        self._sent: tuple[_Levels, _Levels] = ({}, {})
         self._last_depth: Depth | None = None
         self.dropped = 0  # subscribers disconnected for falling behind
 
     @property
     def subscribers(self) -> int:
-        return len(self._subscribers) + sum(len(group) for group in self._accounts.values())
+        accounts = sum(len(group) for group in self._accounts.values())
+        return len(self._subscribers) + len(self._incremental) + accounts
 
     def subscribe(self, engine: MatchingEngine) -> tuple[Subscriber, str]:
         """Register a subscriber and return the depth snapshot to send it first."""
@@ -54,6 +68,24 @@ class MarketDataHub:
         depth = engine.book.depth(self._depth_levels)
         self._last_depth = depth
         return subscriber, self._depth_message(engine.last_seq, depth)
+
+    def subscribe_incremental(self, engine: MatchingEngine) -> tuple[Subscriber, str]:
+        """Like :meth:`subscribe`, for the incremental feed."""
+        subscriber = Subscriber(self._subscriber_queue)
+        self._incremental.add(subscriber)
+        # The engine only changes in the same step as publish(), so this is also
+        # what every earlier incremental subscriber has already been told.
+        depth = engine.book.depth(self._depth_levels)
+        self._sent = _levels(depth.bids), _levels(depth.asks)
+        snapshot = {
+            "type": "l2_snapshot",
+            "symbol": self.spec.symbol,
+            "feed_seq": self._feed_seq,
+            "seq": engine.last_seq,
+            "bids": self._render(self._sent[0]),
+            "asks": self._render(self._sent[1]),
+        }
+        return subscriber, msgspec.json.encode(snapshot).decode()
 
     def subscribe_account(self, account: int, engine: MatchingEngine) -> tuple[Subscriber, str]:
         """Register for one account's executions; return the greeting to send first."""
@@ -69,6 +101,7 @@ class MarketDataHub:
 
     def unsubscribe(self, subscriber: Subscriber) -> None:
         self._subscribers.discard(subscriber)
+        self._incremental.discard(subscriber)
         for account, group in list(self._accounts.items()):
             group.discard(subscriber)
             if not group:
@@ -79,7 +112,7 @@ class MarketDataHub:
         if self._accounts:
             events = list(events)
             self._publish_accounts(events)
-        if not self._subscribers:
+        if not (self._subscribers or self._incremental):
             return
         spec = self.spec
         for e in events:
@@ -95,10 +128,37 @@ class MarketDataHub:
                     "taker_side": e.taker_side,
                 }
                 self._broadcast(msgspec.json.encode(trade).decode())
+                if self._incremental:
+                    self._broadcast_incremental(trade)
         depth = engine.book.depth(self._depth_levels)
         if depth != self._last_depth:
             self._last_depth = depth
             self._broadcast(self._depth_message(engine.last_seq, depth))
+        if self._incremental:
+            self._publish_changes(depth, engine.last_seq)
+
+    def _publish_changes(self, depth: Depth, seq: int) -> None:
+        now = _levels(depth.bids), _levels(depth.asks)
+        changed = []
+        for old, new in zip(self._sent, now, strict=True):
+            side = {price: level for price, level in new.items() if old.get(price) != level}
+            side.update((price, (0, 0)) for price in old.keys() - new.keys())  # gone
+            changed.append(self._render(side))
+        self._sent = now
+        if any(changed):
+            bids, asks = changed
+            update = {"type": "l2_update", "symbol": self.spec.symbol}
+            self._broadcast_incremental(update | {"seq": seq, "bids": bids, "asks": asks})
+
+    def _broadcast_incremental(self, body: dict[str, object]) -> None:
+        self._feed_seq += 1
+        message = msgspec.json.encode(body | {"feed_seq": self._feed_seq}).decode()
+        for subscriber in list(self._incremental):
+            self._send(subscriber, message)
+
+    def _render(self, levels: _Levels) -> list[list[object]]:
+        spec = self.spec
+        return [[spec.price(p), spec.qty(q), orders] for p, (q, orders) in levels.items()]
 
     def _publish_accounts(self, events: list[Event]) -> None:
         spec = self.spec

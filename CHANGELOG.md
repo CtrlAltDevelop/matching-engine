@@ -13,6 +13,8 @@ cannot read the previous release's files is a major version.
 - `client_order_id` on new orders: a retry returns the first answer instead of
   placing a second order. Stored as WAL record kind 5 and in snapshots; older
   releases cannot read a log that contains it.
+- Opt-in incremental L2 feed, `WS /markets/{symbol}/ws?feed=incremental`, with a
+  gap-free `feed_seq`. The default feed is unchanged.
 - `GET /metrics` in the Prometheus text format.
 - Optional price bands (`ME_PRICE_BAND_PCT`) and maximum order size
   (`ME_MAX_ORDER_QTY`), both off by default.

@@ -180,6 +180,16 @@ alone decides: the rest of a retry's body is ignored. Each market remembers its
 newest 100,000 ids, in the WAL and snapshots, so retries survive a restart; an
 evicted id is treated as new.
 
+## Incremental L2 feed
+
+`WS /markets/{symbol}/ws` pushes a full top-`n` depth whenever it changes. Add
+`?feed=incremental` to receive one `l2_snapshot`, then `l2_update` messages with
+only the levels that changed, as `[price, qty, orders]` for the new totals;
+`orders` of 0 means the level left the top `n`. `trade` messages arrive on the
+same stream. Every message after the snapshot has a `feed_seq` exactly one above
+the previous one (`seq` is the engine's and has gaps): on a gap, reconnect for a
+new snapshot. `feed_seq` restarts with the gateway.
+
 ## Metrics
 
 `GET /metrics` serves Prometheus text, one series per market: `me_commands_total`,
@@ -301,8 +311,7 @@ uv tool run py-spy record -o flame.svg -- python bench/bench_engine.py --orders 
   `trade` events, so an account cannot trade funds it does not have.
 - **Replication:** acknowledge once a follower has the WAL record, to take
   the fsync out of the latency path without losing durability.
-- **Incremental L2/L3 feed** with sequence numbers for gap detection, instead
-  of full depth snapshots.
+- **Incremental L3 feed**, per order, alongside the incremental L2 one.
 
 ## Known limitations
 
@@ -316,8 +325,8 @@ uv tool run py-spy record -o flame.svg -- python bench/bench_engine.py --orders 
   engine; the gateway makes them globally unique by using the sequence number.
 - **Tick and lot size are fixed per market**; changing them would
   reinterpret stored orders.
-- **Depth over WebSocket is a full top-*n* snapshot per change**: simple and
-  impossible to drift, but heavier than deltas.
+- **The default depth feed is a full top-*n* snapshot per change**: simple and
+  impossible to drift, but heavier than the opt-in incremental one.
 - **A checkpoint pauses its market while the snapshot is encoded**; only the
   file write runs off-thread.
 

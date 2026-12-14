@@ -155,6 +155,18 @@ uv run matching-engine verify data/BTC-USDT
 It prints the snapshot used, the records replayed, any torn tail found, and
 the state hash.
 
+To read the log itself, export it as JSON lines (also read-only):
+
+```bash
+uv run matching-engine export data/BTC-USDT                     # one command per line
+uv run matching-engine export data/BTC-USDT --events --from-seq 5000
+```
+
+Prices and quantities are the engine's integer ticks and lots. The output
+contains every account. It starts at the oldest segment still on disk (old ones
+are pruned after checkpoints); with `--events`, lines older than the oldest
+usable snapshot have no `events`.
+
 ### Configuration
 
 | Variable | Default | Meaning |

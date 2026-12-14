@@ -1,4 +1,4 @@
-"""Command-line entry point: run the gateway, or verify a market's files offline."""
+"""Command-line entry point: run the gateway, or inspect a market's files offline."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import msgspec
 
-from matching_engine.journal import Journal
+from matching_engine.journal import Journal, read_history
 from matching_engine.snapshot import SnapshotError
 from matching_engine.wal import WalCorruptionError
 
@@ -49,6 +49,27 @@ def verify(market_dir: Path) -> int:
     return 0
 
 
+def export(market_dir: Path, *, events: bool, from_seq: int) -> int:
+    """Print the log as JSON lines, read-only. Exit 1 if it is missing or damaged."""
+    try:
+        for sc, caused in read_history(market_dir, events=events):
+            if sc.seq < from_seq:
+                continue
+            line = {"seq": sc.seq, "ts": sc.ts, "command": _tagged(sc.command)}
+            if caused is not None:
+                line["events"] = [_tagged(e) for e in caused]
+            print(msgspec.json.encode(line).decode())
+    except (OSError, WalCorruptionError, SnapshotError) as exc:
+        print(f"export failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _tagged(struct: msgspec.Struct) -> dict[str, object]:
+    """Every field, defaults included (``to_builtins`` would omit some)."""
+    return {"type": struct.__struct_config__.tag} | msgspec.structs.asdict(struct)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="matching-engine")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -60,12 +81,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     verify_cmd = commands.add_parser("verify", help="check a market directory without repairing")
     verify_cmd.add_argument("market_dir", type=Path)
+    export_cmd = commands.add_parser("export", help="print a market's log as JSON lines")
+    export_cmd.add_argument("market_dir", type=Path)
+    export_cmd.add_argument("--events", action="store_true", help="replay, and include events")
+    export_cmd.add_argument("--from-seq", type=int, default=1, help="first seq to print")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     if args.command == "serve":
         serve(args.host, args.port, access_log=args.access_log)
         return 0
+    if args.command == "export":
+        return export(args.market_dir, events=args.events, from_seq=args.from_seq)
     return verify(args.market_dir)
 
 

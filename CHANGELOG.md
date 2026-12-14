@@ -13,6 +13,8 @@ cannot read the previous release's files is a major version.
 - `client_order_id` on new orders: a retry returns the first answer instead of
   placing a second order. Stored as WAL record kind 5 and in snapshots; older
   releases cannot read a log that contains it.
+- `matching-engine export`: the WAL, optionally with replayed events, as JSON
+  lines. Read-only.
 - Recent public trades and candles, `GET /markets/{symbol}/trades` and
   `/candles`. In memory only: lost on restart.
 - Opt-in incremental L2 feed, `WS /markets/{symbol}/ws?feed=incremental`, with a

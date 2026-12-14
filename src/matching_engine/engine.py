@@ -51,6 +51,7 @@ _HASH_COUNTERS = struct.Struct("<QQq")
 _HASH_ORDER = struct.Struct("<QQ?qq")
 _TIF_ORDER = tuple(TimeInForce)
 _STP_ORDER = tuple(SelfTradePrevention)
+_OPEN = MarketMode.OPEN  # bound once: an enum member lookup costs on the hot path
 # How many client order ids a market remembers, oldest dropped first. Replay depends on it,
 # so it is part of the log format, not a setting.
 CLIENT_ID_WINDOW = 100_000
@@ -182,7 +183,7 @@ class MatchingEngine:
             if key in self.client_orders:
                 reason = RejectReason.DUPLICATE_CLIENT_ORDER_ID
                 return [OrderRejected(seq, sc.ts, cmd.order_id, cmd.account, reason)]
-        if self.mode is not MarketMode.OPEN:
+        if self.mode is not _OPEN:
             refused = self._refused_by_mode(cmd, seq, sc.ts)
             if refused is not None:
                 return [refused]

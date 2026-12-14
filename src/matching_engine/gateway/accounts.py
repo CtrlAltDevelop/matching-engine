@@ -12,9 +12,16 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Path, Query, Request, WebSocket, status
 
 from matching_engine.book import BookEntry, RestingOrder
-from matching_engine.domain import MAX_INT64, NewOrder
+from matching_engine.domain import MAX_INT64, CancelAll, NewOrder
+from matching_engine.events import OrderCancelled
 from matching_engine.gateway.deps import Symbol, market_or_404, socket_market, stream
-from matching_engine.gateway.schemas import OpenOrdersResponse, OrderState
+from matching_engine.gateway.schemas import (
+    MassCancelResponse,
+    OpenOrdersResponse,
+    OrderState,
+    render_event,
+)
+from matching_engine.gateway.worker import MarketUnavailableError
 from matching_engine.market import MarketSpec
 
 router = APIRouter()
@@ -31,6 +38,21 @@ async def open_orders(request: Request, symbol: Symbol, account: Account) -> Ope
     orders = [_resting(spec, e) for e in engine.book.entries() if e.account == account]
     orders += [_parked(spec, o) for o in engine.stops.values() if o.account == account]
     return OpenOrdersResponse(symbol=spec.symbol, seq=engine.last_seq, orders=orders)
+
+
+@router.delete("/markets/{symbol}/orders")
+async def cancel_all(request: Request, symbol: Symbol, account: Account) -> MassCancelResponse:
+    """Cancel everything the account has open on this market, atomically."""
+    worker = market_or_404(request, symbol)
+    try:
+        sc, events = await worker.submit(lambda _seq: CancelAll(account))
+    except MarketUnavailableError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
+    return MassCancelResponse(
+        seq=sc.seq,
+        cancelled=[e.order_id for e in events if isinstance(e, OrderCancelled)],
+        events=[render_event(worker.spec, e) for e in events],
+    )
 
 
 @router.get("/markets/{symbol}/orders/{order_id}")

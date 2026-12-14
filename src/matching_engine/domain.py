@@ -89,7 +89,13 @@ class ReplaceOrder(msgspec.Struct, frozen=True, gc=False, tag="replace"):
     qty: int
 
 
-type Command = NewOrder | CancelOrder | ReplaceOrder
+class CancelAll(msgspec.Struct, frozen=True, gc=False, tag="cancel_all"):
+    """Cancel everything one account has open on this market, parked stops included."""
+
+    account: int
+
+
+type Command = NewOrder | CancelOrder | ReplaceOrder | CancelAll
 
 
 class SequencedCommand(msgspec.Struct, frozen=True, gc=False):

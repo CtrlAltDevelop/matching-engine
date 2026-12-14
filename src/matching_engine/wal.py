@@ -41,7 +41,9 @@ import msgspec
 
 from matching_engine.domain import (
     MAX_CLIENT_ORDER_ID,
+    CancelAll,
     CancelOrder,
+    Command,
     NewOrder,
     OrderType,
     ReplaceOrder,
@@ -65,6 +67,8 @@ _REPLACE = struct.Struct("<BQqQQqq")
 _NEW_STOP = struct.Struct("<BQqQQBBBBqqq")
 # a NewOrder with a client order id: the _NEW_STOP layout (stop_price may be 0), then the
 # id's ASCII bytes to the end of the payload
+# kind, seq, ts, account
+_CANCEL_ALL = struct.Struct("<BQqQ")
 _MAX_PAYLOAD = max(_NEW.size, _CANCEL.size, _REPLACE.size, _NEW_STOP.size + MAX_CLIENT_ORDER_ID)
 
 _KIND_NEW = 1
@@ -72,6 +76,7 @@ _KIND_CANCEL = 2
 _KIND_REPLACE = 3
 _KIND_NEW_STOP = 4
 _KIND_NEW_CLIENT_ID = 5
+_KIND_CANCEL_ALL = 6
 _FLAG_POST_ONLY = 0x01
 
 # Enum <-> byte code tables. Codes are positions in these tuples, so new
@@ -131,6 +136,8 @@ def encode(sc: SequencedCommand) -> bytes:
             payload = _NEW.pack(_KIND_NEW, *fields)
     elif type(cmd) is CancelOrder:
         payload = _CANCEL.pack(_KIND_CANCEL, sc.seq, sc.ts, cmd.order_id, cmd.account)
+    elif type(cmd) is CancelAll:
+        payload = _CANCEL_ALL.pack(_KIND_CANCEL_ALL, sc.seq, sc.ts, cmd.account)
     else:
         assert type(cmd) is ReplaceOrder
         payload = _REPLACE.pack(
@@ -160,7 +167,7 @@ def decode(payload: bytes) -> SequencedCommand:
             client_id = payload[_NEW_STOP.size :].decode("ascii")
         else:
             _, seq, ts, oid, account, side, otype, tif_stp, flags, price, qty = _NEW.unpack(payload)
-        command: NewOrder | CancelOrder | ReplaceOrder = NewOrder(
+        command: Command = NewOrder(
             oid,
             account,
             _SIDES[side],
@@ -173,6 +180,9 @@ def decode(payload: bytes) -> SequencedCommand:
             stop_price,
             client_id,
         )
+    elif kind == _KIND_CANCEL_ALL and len(payload) == _CANCEL_ALL.size:
+        _, seq, ts, account = _CANCEL_ALL.unpack(payload)
+        command = CancelAll(account)
     elif kind == _KIND_CANCEL and len(payload) == _CANCEL.size:
         _, seq, ts, oid, account = _CANCEL.unpack(payload)
         command = CancelOrder(oid, account)

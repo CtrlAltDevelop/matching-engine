@@ -189,6 +189,8 @@ account they may use.
   that account's `fill` and `order_triggered` messages. Live only; nothing is
   replayed after a reconnect.
 - `GET /markets/{symbol}/orders?account=`: open orders, parked stops included.
+- `DELETE /markets/{symbol}/orders?account=`: cancel all of them, atomically:
+  one command, one WAL record, one `seq`. Atomic per market, not across markets.
 - `GET /markets/{symbol}/orders/{order_id}?account=`: `resting`, `pending`,
   `filled`, `cancelled` or `rejected`. Open orders are read from the engine and
   survive restarts. How an order ended is kept in memory only, for the newest

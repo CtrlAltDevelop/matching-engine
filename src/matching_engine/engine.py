@@ -17,6 +17,7 @@ import msgspec
 from matching_engine.book import BookEntry, BookSide, OrderBook, RestingOrder
 from matching_engine.domain import (
     MAX_INT64,
+    CancelAll,
     CancelOrder,
     NewOrder,
     OrderType,
@@ -171,6 +172,8 @@ class MatchingEngine:
             )
         elif type(cmd) is CancelOrder:
             events = self._cancel(cmd, seq, sc.ts)
+        elif type(cmd) is CancelAll:
+            events = self._cancel_all(cmd, seq, sc.ts)
         else:
             assert type(cmd) is ReplaceOrder
             events = self._replace(cmd, seq, sc.ts)
@@ -408,6 +411,16 @@ class MatchingEngine:
                 seq, ts, order.order_id, order.account, order.remaining, CancelReason.USER
             )
         ]
+
+    def _cancel_all(self, c: CancelAll, seq: int, ts: int) -> list[Event]:
+        # Priority order, not dict order: a restored engine must emit the same event list.
+        # shortcut: scans every resting order; index by account if books get deep.
+        ids = [e.order_id for e in self.book.entries() if e.account == c.account]
+        ids += [o.order_id for o in self.stops.values() if o.account == c.account]
+        events: list[Event] = []
+        for order_id in ids:
+            events += self._cancel(CancelOrder(order_id, c.account), seq, ts)
+        return events
 
     def _replace(self, r: ReplaceOrder, seq: int, ts: int) -> list[Event]:
         order = self.book.orders.get(r.order_id)

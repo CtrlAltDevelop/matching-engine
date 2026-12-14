@@ -13,6 +13,8 @@ cannot read the previous release's files is a major version.
 - `client_order_id` on new orders: a retry returns the first answer instead of
   placing a second order. Stored as WAL record kind 5 and in snapshots; older
   releases cannot read a log that contains it.
+- Atomic mass cancel by account, `DELETE /markets/{symbol}/orders?account=`
+  (`ME_ACCOUNT_API=1`). WAL record kind 6.
 - Open-orders and order-status queries, parked stops included
   (`ME_ACCOUNT_API=1`).
 - Account execution feed, `WS /markets/{symbol}/accounts/{account}/ws`: fills

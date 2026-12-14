@@ -135,6 +135,12 @@ class OpenOrdersResponse(BaseModel):
     orders: list[OrderState]
 
 
+class MassCancelResponse(BaseModel):
+    seq: int
+    cancelled: list[int]
+    events: list[dict[str, Any]]
+
+
 class MarketInfo(BaseModel):
     symbol: str
     tick_size: str

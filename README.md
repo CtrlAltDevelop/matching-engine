@@ -167,6 +167,8 @@ the state hash.
 | `ME_SNAPSHOT_EVERY` | `100000` | Commands between checkpoints |
 | `ME_DEPTH_LEVELS` | `20` | L2 levels pushed over WebSocket |
 | `ME_SUBSCRIBER_QUEUE` | `1000` | Messages buffered per subscriber before it is dropped |
+| `ME_PRICE_BAND_PCT` | off | Refuse (422) a limit price further than this percentage from the last trade (a stop-limit: from its stop price). Nothing is checked before the first trade, and market orders have no price to check |
+| `ME_MAX_ORDER_QTY` | off | `SYMBOL:QTY`, comma-separated: refuse (422) a larger order or amend |
 | `ME_ACCOUNT_API` | `0` | `1` mounts the [account routes](#account-routes), which have **no authentication** |
 
 ## Client order ids

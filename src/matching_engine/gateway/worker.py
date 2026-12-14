@@ -29,6 +29,7 @@ from matching_engine.domain import Command, SequencedCommand
 from matching_engine.engine import MatchingEngine
 from matching_engine.events import Event
 from matching_engine.gateway.history import ClosedOrders
+from matching_engine.gateway.limits import Limits
 from matching_engine.gateway.marketdata import MarketDataHub
 from matching_engine.journal import Journal, RecoveryReport
 from matching_engine.market import MarketSpec
@@ -67,11 +68,13 @@ class MarketWorker:
         snapshot_every: int,
         clock: Callable[[], int] = time.time_ns,
         track_closed: bool = False,
+        limits: Limits | None = None,
     ) -> None:
         self.spec = spec
         self.engine = engine
         self.hub = hub
         self.closed = ClosedOrders() if track_closed else None
+        self.limits = limits or Limits()
         self._journal = journal
         self._sequencer = Sequencer(report.last_seq + 1, report.last_ts, clock)
         self._queue: asyncio.Queue[_Request | object] = asyncio.Queue(maxsize=queue_max)

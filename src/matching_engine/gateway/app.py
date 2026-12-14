@@ -22,6 +22,7 @@ from matching_engine.events import (
 from matching_engine.gateway import accounts
 from matching_engine.gateway.config import Settings
 from matching_engine.gateway.deps import Symbol, market_or_404, socket_market, stream
+from matching_engine.gateway.limits import market_limits
 from matching_engine.gateway.marketdata import MarketDataHub
 from matching_engine.gateway.schemas import (
     BookOrder,
@@ -73,6 +74,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 def open_markets(settings: Settings) -> dict[str, MarketWorker]:
     """Recover every configured market from its own directory."""
     workers = {}
+    limits = market_limits(settings)  # before any market is opened, so a bad limit is clean
     for spec in settings.markets:
         journal = Journal(settings.data_dir / spec.symbol, fsync=settings.fsync)
         engine, report = journal.recover()
@@ -89,6 +91,7 @@ def open_markets(settings: Settings) -> dict[str, MarketWorker]:
             queue_max=settings.queue_max,
             snapshot_every=settings.snapshot_every,
             track_closed=settings.account_api,
+            limits=limits[spec.symbol],
         )
     return workers
 
@@ -125,6 +128,10 @@ async def place_order(request: Request, symbol: Symbol, body: OrderRequest) -> O
     worker = market_or_404(request, symbol)
     try:
         template = body.to_command(worker.spec, order_id=0)
+        # A retry must get its first answer, even if the price has since moved away.
+        if (template.account, template.client_order_id) not in worker.engine.client_orders:
+            reference = template.stop_price or worker.engine.last_trade_price
+            worker.limits.check(template.qty, template.price, reference)
     except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     try:
@@ -191,6 +198,7 @@ async def replace_order(
     worker = market_or_404(request, symbol)
     try:
         command = body.to_command(worker.spec, order_id, account)
+        worker.limits.check(command.qty, command.price, worker.engine.last_trade_price)
     except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     try:

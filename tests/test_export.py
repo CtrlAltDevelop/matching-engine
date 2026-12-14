@@ -101,3 +101,17 @@ def test_damage_and_a_missing_directory_fail(
     (tmp_path / "wal").mkdir()
     (tmp_path / "wal" / f"{1:020d}.wal").write_bytes(b"garbage!garbage!")
     assert export(capsys, tmp_path)[0] == 1
+
+
+def test_it_says_when_earlier_history_has_been_pruned(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    live = Market(tmp_path)
+    live.run(FLOW[:100])
+    live.checkpoint()  # with a single snapshot, everything before it is pruned
+    live.close()
+
+    code, lines = export(capsys, tmp_path)
+
+    assert (code, lines) == (0, [])
+    assert "records before seq 101 have been pruned" in caplog.text

@@ -211,6 +211,8 @@ def read_history(
     if not segments:
         raise FileNotFoundError(f"{root}: no WAL segments")
     start = segments[0][0] - 1
+    if start:
+        log.warning("records before seq %d have been pruned", start + 1)
     engine = _engine_at(root, start) if events else None
     tails: list[SegmentReader] = []
     for sc in _scan(segments, start, tails):

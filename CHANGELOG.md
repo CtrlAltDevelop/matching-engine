@@ -8,6 +8,8 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-15
+
 ### Added
 
 - `client_order_id` on new orders: resending the same order returns the first answer instead of
@@ -144,7 +146,8 @@ cannot read the previous release's files is a major version.
 - Golden, property-based, replay, crash (killed subprocess) and gateway tests;
   engine, recovery and end-to-end benchmarks.
 
-[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.0...v0.2.1

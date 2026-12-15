@@ -21,12 +21,14 @@ from __future__ import annotations
 
 import itertools
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 
 import msgspec
 
 from matching_engine.domain import SequencedCommand
 from matching_engine.engine import MatchingEngine
+from matching_engine.events import Event
 from matching_engine.snapshot import SnapshotError, read_snapshot, write_snapshot
 from matching_engine.wal import SegmentReader, SegmentWriter, TornTail, WalCorruptionError
 
@@ -70,36 +72,19 @@ class Journal:
         """
         engine, last_ts, rejected = self._load_snapshot()
         snapshot_seq = engine.last_seq
-        segments = self._segments()
         replayed = 0
         torn: TornTail | None = None
-        for i, (first_seq, path) in enumerate(segments):
-            is_last = i == len(segments) - 1
-            if not is_last and segments[i + 1][0] - 1 <= engine.last_seq:
-                continue  # every record here is already inside the snapshot
-            reader = SegmentReader(path)
-            expected = first_seq
-            for sc in reader:
-                if sc.seq != expected:
-                    raise WalCorruptionError(f"{path}: expected seq {expected}, found {sc.seq}")
-                expected += 1
-                if sc.seq <= engine.last_seq:
-                    continue
-                if sc.seq != engine.last_seq + 1:
-                    raise WalCorruptionError(
-                        f"{path}: history is missing between seq {engine.last_seq} and {sc.seq}"
-                    )
-                engine.process(sc)
-                last_ts = sc.ts
-                replayed += 1
-            if reader.torn is not None:
-                if not is_last:
-                    raise WalCorruptionError(f"{path}: torn write inside a sealed segment")
-                torn = reader.torn
-                log.warning("torn WAL tail in %s: %s", path.name, torn)
-                if repair:
-                    with path.open("r+b") as f:
-                        f.truncate(reader.valid_end)
+        tails: list[SegmentReader] = []
+        for sc in _scan(self._segments(), engine.last_seq, tails):
+            engine.process(sc)
+            last_ts = sc.ts
+            replayed += 1
+        for reader in tails:  # at most one: the newest segment's
+            torn = reader.torn
+            log.warning("torn WAL tail in %s: %s", reader.path.name, torn)
+            if repair:
+                with reader.path.open("r+b") as f:
+                    f.truncate(reader.valid_end)
         report = RecoveryReport(snapshot_seq, replayed, engine.last_seq, last_ts, torn, rejected)
         return engine, report
 
@@ -179,6 +164,75 @@ class Journal:
 
     def _snapshots(self) -> list[tuple[int, Path]]:
         return _numbered(self.snapshot_dir, _SNAPSHOT_SUFFIX)
+
+
+def _scan(
+    segments: list[tuple[int, Path]], after: int, tails: list[SegmentReader]
+) -> Iterator[SequencedCommand]:
+    """Every record later than ``after``, in order and gap-free, or raise.
+
+    A torn tail ends the scan; the segment's reader is appended to ``tails``.
+    """
+    last = after
+    for i, (first_seq, path) in enumerate(segments):
+        is_last = i == len(segments) - 1
+        if not is_last and segments[i + 1][0] - 1 <= last:
+            continue  # every record here is already covered
+        reader = SegmentReader(path)
+        expected = first_seq
+        for sc in reader:
+            if sc.seq != expected:
+                raise WalCorruptionError(f"{path}: expected seq {expected}, found {sc.seq}")
+            expected += 1
+            if sc.seq <= last:
+                continue
+            if sc.seq != last + 1:
+                raise WalCorruptionError(
+                    f"{path}: history is missing between seq {last} and {sc.seq}"
+                )
+            yield sc
+            last = sc.seq
+        if reader.torn is not None:
+            if not is_last:
+                raise WalCorruptionError(f"{path}: torn write inside a sealed segment")
+            tails.append(reader)
+
+
+def read_history(
+    root: Path, *, events: bool = False
+) -> Iterator[tuple[SequencedCommand, list[Event] | None]]:
+    """A market's log, oldest record first, without changing anything on disk.
+
+    With ``events`` the commands are replayed too. Events need the book as it
+    was, so where old segments have been pruned they start after the oldest
+    usable snapshot, and are ``None`` before it.
+    """
+    segments = _numbered(root / "wal", _SEGMENT_SUFFIX)
+    if not segments:
+        raise FileNotFoundError(f"{root}: no WAL segments")
+    start = segments[0][0] - 1
+    if start:
+        log.warning("records before seq %d have been pruned", start + 1)
+    engine = _engine_at(root, start) if events else None
+    tails: list[SegmentReader] = []
+    for sc in _scan(segments, start, tails):
+        applied = engine is not None and sc.seq > engine.last_seq
+        yield sc, engine.process(sc) if engine is not None and applied else None
+    for reader in tails:
+        log.warning("torn WAL tail in %s: %s", reader.path.name, reader.torn)
+
+
+def _engine_at(root: Path, seq: int) -> MatchingEngine:
+    """The oldest engine state from which the log after ``seq`` can be replayed."""
+    if seq == 0:
+        return MatchingEngine()
+    for snapshot_seq, path in _numbered(root / "snapshots", _SNAPSHOT_SUFFIX):
+        if snapshot_seq >= seq:
+            try:
+                return read_snapshot(path)[0]
+            except SnapshotError as exc:
+                log.error("skipping snapshot: %s", exc)
+    raise SnapshotError(f"{root}: no usable snapshot to replay from seq {seq}")
 
 
 def _numbered(directory: Path, suffix: str) -> list[tuple[int, Path]]:

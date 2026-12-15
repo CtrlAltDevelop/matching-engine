@@ -242,7 +242,8 @@ def order_outcome(order: NewOrder, events: list[Event]) -> tuple[OrderStatus, in
     if order.stop_price and not any(isinstance(e, OrderTriggered) for e in events):
         return ("rejected", 0) if isinstance(events[0], OrderRejected) else ("pending", 0)
     for e in events:
-        if isinstance(e, OrderRejected):
+        # a stop fired by this command can be rejected too: that is not this order's outcome
+        if isinstance(e, OrderRejected) and e.order_id == order.order_id:
             return "rejected", 0
         if isinstance(e, Trade) and e.taker_order_id == order.order_id:
             filled += e.qty

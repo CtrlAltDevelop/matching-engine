@@ -55,7 +55,7 @@ class OrderRequest(BaseModel):
     client_order_id: str | None = Field(
         default=None,
         pattern=rf"^[A-Za-z0-9._:-]{{1,{MAX_CLIENT_ORDER_ID}}}$",
-        description="Idempotency key: a repeat from the same account returns the first answer",
+        description="Idempotency key: resending the same order returns the first answer",
     )
 
     def to_command(self, spec: MarketSpec, order_id: int) -> NewOrder:

@@ -21,7 +21,7 @@ from fastapi import (
 )
 
 from matching_engine import __version__
-from matching_engine.domain import MAX_INT64, CancelOrder, Side
+from matching_engine.domain import MAX_INT64, CancelOrder, NewOrder, Side
 from matching_engine.events import (
     Event,
     OrderCancelled,
@@ -156,7 +156,8 @@ async def place_order(request: Request, symbol: Symbol, body: OrderRequest) -> O
     try:
         template = body.to_command(worker.spec, order_id=0)
         # A retry must get its first answer, even if the price has since moved away.
-        if (template.account, template.client_order_id) not in worker.engine.client_orders:
+        known = worker.engine.client_orders.get((template.account, template.client_order_id))
+        if known is None or not _is_retry(known.order, template):
             reference = template.stop_price or worker.engine.last_trade_price
             worker.limits.check(template.qty, template.price, reference)
     except ValueError as exc:
@@ -172,7 +173,7 @@ async def place_order(request: Request, symbol: Symbol, body: OrderRequest) -> O
     seq, duplicate = sc.seq, False
     if order.client_order_id and _repeats_a_client_id(events):
         original = worker.engine.client_orders.get((order.account, order.client_order_id))
-        if original is not None:
+        if original is not None and _is_retry(original.order, order):
             order, events, duplicate = original.order, original.events, True
             seq = events[0].seq
     outcome, filled = order_outcome(order, events)
@@ -184,6 +185,15 @@ async def place_order(request: Request, symbol: Symbol, body: OrderRequest) -> O
         filled_quantity=worker.spec.qty(filled),
         events=[render_event(worker.spec, e) for e in events],
     )
+
+
+def _is_retry(first: NewOrder, again: NewOrder) -> bool:
+    """Whether ``again`` asks for what ``first`` did, order id aside.
+
+    Accounts are not authenticated and ids can be guessable, so knowing an id
+    alone must not return another caller's order.
+    """
+    return first == msgspec.structs.replace(again, order_id=first.order_id)
 
 
 def _repeats_a_client_id(events: list[Event]) -> bool:

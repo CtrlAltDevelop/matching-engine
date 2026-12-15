@@ -39,9 +39,11 @@ unless configured:
 
 Two things are always on and worth knowing:
 
-- A repeated `client_order_id` returns the first order's full answer to whoever
-  sends that account and id, even with `ME_ACCOUNT_API` off. Use unguessable
-  ids (a UUID).
+- Resending an order with its `client_order_id` returns the first order's full
+  answer to whoever sends that account, id and identical order, even with
+  `ME_ACCOUNT_API` off. A different order under a used id is rejected and shows
+  nothing. A common order with a guessable id can still be guessed, so use
+  unguessable ids (a UUID).
 - `/metrics` shows per-market activity, without account data.
 
 `matching-engine export` prints every account's orders; treat its output like

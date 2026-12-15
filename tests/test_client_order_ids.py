@@ -92,3 +92,20 @@ def test_a_malformed_client_order_id_is_a_422(tmp_path: Path, bad: str) -> None:
         response = order(c, side="buy", price="1", quantity="1", client_order_id=bad)
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "guess",
+    [{"price": "1"}, {"side": "sell"}, {"quantity": "2"}, {"post_only": True}],
+)
+def test_a_reused_id_with_a_different_order_reveals_nothing(
+    tmp_path: Path, guess: dict[str, object]
+) -> None:
+    body = {"side": "buy", "price": "100", "quantity": "1", "client_order_id": "1"}
+    with TestClient(create_app(settings(tmp_path))) as c:
+        original = order(c, **body).json()
+        other = order(c, **{**body, **guess}).json()
+
+    assert (other["status"], other["duplicate"]) == ("rejected", False)
+    assert other["order_id"] != original["order_id"]
+    assert [e["reason"] for e in other["events"]] == ["duplicate_client_order_id"]

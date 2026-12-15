@@ -10,7 +10,7 @@ cannot read the previous release's files is a major version.
 
 ### Added
 
-- `client_order_id` on new orders: a retry returns the first answer instead of
+- `client_order_id` on new orders: resending the same order returns the first answer instead of
   placing a second order. Stored as WAL record kind 5 and in snapshots; older
   releases cannot read a log that contains it.
 - Halt and cancel-only modes, set on `POST /admin/markets/{symbol}/mode`. Off

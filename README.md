@@ -191,8 +191,9 @@ a full history, export before segments are pruned.
 
 Send `client_order_id` (1 to 36 of `A-Z a-z 0-9 . _ : -`) with a new order to
 make it safe to retry after a timeout or a crash. A repeat from the same account
-places nothing and returns the first answer with `"duplicate": true`. The id
-alone decides: the rest of a retry's body is ignored. Each market remembers its
+places nothing and returns the first answer with `"duplicate": true`, provided it
+asks for the same order. A different order under a used id places nothing
+either: it is rejected with `duplicate_client_order_id`. Each market remembers its
 newest 100,000 ids, in the WAL and snapshots, so retries survive a restart; an
 evicted id is treated as new.
 

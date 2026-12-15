@@ -17,6 +17,7 @@ import msgspec
 
 # Quantities and prices are packed as signed 64-bit integers in the WAL.
 MAX_INT64 = (1 << 63) - 1
+MAX_CLIENT_ORDER_ID = 36  # bytes; a UUID in text form
 
 
 class Side(StrEnum):
@@ -44,6 +45,12 @@ class SelfTradePrevention(StrEnum):
     CANCEL_BOTH = "cancel_both"  # cancel both
 
 
+class MarketMode(StrEnum):
+    OPEN = "open"
+    CANCEL_ONLY = "cancel_only"  # no new orders or amends
+    HALTED = "halted"  # nothing changes the book, cancels included
+
+
 class NewOrder(msgspec.Struct, frozen=True, gc=False, tag="new", omit_defaults=True):
     """Place an order. ``price`` is ignored (and must be 0) for market orders.
 
@@ -62,6 +69,7 @@ class NewOrder(msgspec.Struct, frozen=True, gc=False, tag="new", omit_defaults=T
     post_only: bool = False
     stp: SelfTradePrevention = SelfTradePrevention.CANCEL_TAKER
     stop_price: int = 0
+    client_order_id: str = ""  # the caller's idempotency key, unique per account
 
 
 class CancelOrder(msgspec.Struct, frozen=True, gc=False, tag="cancel"):
@@ -87,7 +95,19 @@ class ReplaceOrder(msgspec.Struct, frozen=True, gc=False, tag="replace"):
     qty: int
 
 
-type Command = NewOrder | CancelOrder | ReplaceOrder
+class CancelAll(msgspec.Struct, frozen=True, gc=False, tag="cancel_all"):
+    """Cancel everything one account has open on this market, parked stops included."""
+
+    account: int
+
+
+class SetMode(msgspec.Struct, frozen=True, gc=False, tag="set_mode"):
+    """An operator changes what the market accepts. Logged, so it survives a restart."""
+
+    mode: MarketMode
+
+
+type Command = NewOrder | CancelOrder | ReplaceOrder | CancelAll | SetMode
 
 
 class SequencedCommand(msgspec.Struct, frozen=True, gc=False):

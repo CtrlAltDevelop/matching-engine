@@ -121,7 +121,8 @@ is what makes it O(1).
 Every command produces an ordered list of events — `order_accepted`, `trade`,
 `order_cancelled` (reason `user`, `unfilled` or `self_trade`),
 `order_replaced`, `order_triggered`,
-`order_rejected` (with a reason) — each carrying the command's `seq` and `ts`.
+`order_rejected` (with a reason), `mode_changed` — each carrying the command's
+`seq` and `ts`.
 
 ## Quickstart
 
@@ -155,6 +156,20 @@ uv run matching-engine verify data/BTC-USDT
 It prints the snapshot used, the records replayed, any torn tail found, and
 the state hash.
 
+To read the log itself, export it as JSON lines (also read-only):
+
+```bash
+uv run matching-engine export data/BTC-USDT                     # one command per line
+uv run matching-engine export data/BTC-USDT --events --from-seq 5000
+```
+
+Prices and quantities are the engine's integer ticks and lots. The output
+contains every account. It starts at the oldest segment still on disk (old ones
+are pruned after checkpoints, and a clean shutdown checkpoints, so this can be
+very little or nothing; a warning on stderr says where it starts). With
+`--events`, lines older than the oldest usable snapshot have no `events`. To keep
+a full history, export before segments are pruned.
+
 ### Configuration
 
 | Variable | Default | Meaning |
@@ -167,6 +182,89 @@ the state hash.
 | `ME_SNAPSHOT_EVERY` | `100000` | Commands between checkpoints |
 | `ME_DEPTH_LEVELS` | `20` | L2 levels pushed over WebSocket |
 | `ME_SUBSCRIBER_QUEUE` | `1000` | Messages buffered per subscriber before it is dropped |
+| `ME_PRICE_BAND_PCT` | off | Refuse (422) a limit price further than this percentage from the last trade (a stop-limit: from its stop price). Nothing is checked before the first trade, and market orders have no price to check |
+| `ME_MAX_ORDER_QTY` | off | `SYMBOL:QTY`, comma-separated: refuse (422) a larger order or amend |
+| `ME_ADMIN_TOKEN` | unset | Mounts the [admin route](#halt-and-cancel-only) behind this secret (16+ printable ASCII, no spaces) |
+| `ME_ACCOUNT_API` | `0` | `1` mounts the [account routes](#account-routes), which have **no authentication** |
+
+## Client order ids
+
+Send `client_order_id` (1 to 36 of `A-Z a-z 0-9 . _ : -`) with a new order to
+make it safe to retry after a timeout or a crash. A repeat from the same account
+places nothing and returns the first answer with `"duplicate": true`, provided it
+asks for the same order. A different order under a used id places nothing
+either: it is rejected with `duplicate_client_order_id`. Each market remembers its
+newest 100,000 ids, in the WAL and snapshots, so retries survive a restart; an
+evicted id is treated as new.
+
+## Trades and candles
+
+`GET /markets/{symbol}/trades?limit=` returns the newest trades and
+`GET /markets/{symbol}/candles?interval=&limit=` returns OHLCV candles (`1m`,
+`5m`, `15m`, `1h`, `4h`, `1d`, aligned to UTC; intervals without trades are left
+out). Both are public and carry no accounts. **The history is in memory only and
+starts empty after a restart.** Each market keeps 10,000 trades and 10,080
+one-minute candles, so the oldest longer candle can be partial. The WAL is the
+durable record; see `export`.
+
+## Incremental L2 feed
+
+`WS /markets/{symbol}/ws` pushes a full top-`n` depth whenever it changes. Add
+`?feed=incremental` to receive one `l2_snapshot`, then `l2_update` messages with
+only the levels that changed, as `[price, qty, orders]` for the new totals;
+`orders` of 0 means the level left the top `n`. `trade` messages arrive on the
+same stream. Every message after the snapshot has a `feed_seq` exactly one above
+the previous one (`seq` is the engine's and has gaps): on a gap, reconnect for a
+new snapshot. `feed_seq` restarts with the gateway.
+
+## Halt and cancel-only
+
+Off unless `ME_ADMIN_TOKEN` is set.
+
+```bash
+curl -s localhost:8000/admin/markets/BTC-USDT/mode \
+  -H "authorization: Bearer $ME_ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"mode": "halted"}'
+```
+
+`cancel_only` rejects new orders and amends (`cancel_only`); `halted` rejects
+cancels too (`market_halted`); `open` resumes. Rejections are ordinary 200
+responses with `"status": "rejected"`. The change is sequenced and logged, so
+commands queued ahead of it still run, and **the mode survives a restart**: a
+halted market stays halted until a token is configured and it is reopened.
+`GET /markets` and `me_market_mode` show the current mode. A market whose queue
+is full answers 503, to the admin route as well: retry.
+
+This token protects only the admin route. It is compared in constant time, but
+it is one shared secret, not authentication for the rest of the gateway.
+
+## Metrics
+
+`GET /metrics` serves Prometheus text, one series per market: `me_commands_total`,
+`me_batches_total`, `me_trades_total`, `me_rejects_total`,
+`me_subscribers_dropped_total`, `me_last_seq`, `me_resting_orders`,
+`me_parked_stops`, `me_queue_depth`, `me_subscribers`, `me_market_mode` and
+`me_market_failed`.
+Counters start at zero with the process. It holds no account data and is always
+on; keep it off the public internet like the rest of the gateway.
+
+## Account routes
+
+Off by default. **The gateway has no authentication**: with
+`ME_ACCOUNT_API=1`, anyone who can reach it can read and act on any account.
+Enable it only behind something that authenticates the caller and checks which
+account they may use.
+
+- `WS /markets/{symbol}/accounts/{account}/ws`: a `subscribed` greeting, then
+  that account's `fill` and `order_triggered` messages. Live only; nothing is
+  replayed after a reconnect.
+- `GET /markets/{symbol}/orders?account=`: open orders, parked stops included.
+- `DELETE /markets/{symbol}/orders?account=`: cancel all of them, atomically:
+  one command, one WAL record, one `seq`. Atomic per market, not across markets.
+- `GET /markets/{symbol}/orders/{order_id}?account=`: `resting`, `pending`,
+  `filled`, `cancelled` or `rejected`. Open orders are read from the engine and
+  survive restarts. How an order ended is kept in memory only, for the newest
+  10,000 closed orders per market; after that, or after a restart, it is a 404.
 
 ## Tests
 
@@ -256,20 +354,19 @@ uv tool run py-spy record -o flame.svg -- python bench/bench_engine.py --orders 
   become the acceptance tests: same WAL in, same events and hash out.
 - **A process per market**, fed over a ring buffer or shared-memory queue, so
   markets stop sharing one GIL (or run on a free-threaded interpreter).
-- **Client order ids** for idempotent retries after a timeout.
 - **Stop and stop-limit orders**, and amend (price/quantity) with defined
   priority rules.
 - **Ledger integration:** place a hold before sequencing and settle on
   `trade` events, so an account cannot trade funds it does not have.
 - **Replication:** acknowledge once a follower has the WAL record, to take
   the fsync out of the latency path without losing durability.
-- **Incremental L2/L3 feed** with sequence numbers for gap detection, instead
-  of full depth snapshots.
+- **Incremental L3 feed**, per order, alongside the incremental L2 one.
 
 ## Known limitations
 
 - **No authentication, risk checks or balances**; see [SECURITY.md](SECURITY.md).
-  The `account` field is trusted as sent.
+  The `account` field is trusted as sent. The optional price band and size
+  limit are fat-finger guards, checked before sequencing, not risk management.
 - **All markets share one Python process and GIL.** They share no state, so
   this limits aggregate throughput, not correctness.
 - **Throughput is bounded by the HTTP stack**, not the engine; see the
@@ -278,8 +375,8 @@ uv tool run py-spy record -o flame.svg -- python bench/bench_engine.py --orders 
   engine; the gateway makes them globally unique by using the sequence number.
 - **Tick and lot size are fixed per market**; changing them would
   reinterpret stored orders.
-- **Depth over WebSocket is a full top-*n* snapshot per change**: simple and
-  impossible to drift, but heavier than deltas.
+- **The default depth feed is a full top-*n* snapshot per change**: simple and
+  impossible to drift, but heavier than the opt-in incremental one.
 - **A checkpoint pauses its market while the snapshot is encoded**; only the
   file write runs off-thread.
 
@@ -290,6 +387,7 @@ uv tool run py-spy record -o flame.svg -- python bench/bench_engine.py --orders 
 3. [Integer ticks and lots instead of floats or Decimal](docs/adr/0003-integer-ticks-and-lots.md)
 4. [Python first, with a clean path to a Rust core](docs/adr/0004-python-first-with-a-rust-path.md)
 5. [Stop orders trigger on last trade price; amend keeps priority only when shrinking](docs/adr/0005-stop-orders-and-amend.md)
+6. [Client order ids, mass cancel and market modes live in the log](docs/adr/0006-client-ids-mass-cancel-and-modes-in-the-log.md)
 
 ## Contributing and security
 

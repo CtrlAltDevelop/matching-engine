@@ -43,7 +43,7 @@ typing-inspection==0.4.5
     # via
     #   fastapi
     #   pydantic
-uvicorn==0.56.0
+uvicorn==0.57.0
     # via matching-engine
 websockets==17.4
     # via matching-engine

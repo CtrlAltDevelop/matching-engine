@@ -1,0 +1,130 @@
+"""Bounded, in-memory history kept beside a market. Lost on restart.
+
+Nothing here feeds back into the engine, so it can be dropped at any time
+without affecting matching or recovery.
+"""
+
+from __future__ import annotations
+
+import itertools
+from collections import OrderedDict, deque
+from collections.abc import Iterable
+from typing import Literal
+
+import msgspec
+
+from matching_engine.engine import MatchingEngine
+from matching_engine.events import (
+    Event,
+    OrderCancelled,
+    OrderRejected,
+    OrderTriggered,
+    RejectReason,
+    Trade,
+)
+
+CLOSED_ORDERS_KEPT = 10_000  # per market
+TRADES_KEPT = 10_000
+MINUTES_KEPT = 7 * 24 * 60  # one-minute candles with trades: at least a week
+MINUTE_NS = 60 * 10**9
+
+# These refuse a cancel or amend of some order; they say nothing about the order itself.
+_NOT_AN_OUTCOME = frozenset({RejectReason.UNKNOWN_ORDER, RejectReason.NOT_ORDER_OWNER})
+
+
+class ClosedOrder(msgspec.Struct, frozen=True):
+    account: int
+    status: Literal["filled", "cancelled", "rejected"]
+    remaining: int  # lots left unfilled when it closed
+
+
+class ClosedOrders:
+    """How recently finished orders ended, for status queries."""
+
+    def __init__(self, capacity: int = CLOSED_ORDERS_KEPT) -> None:
+        self._orders: OrderedDict[int, ClosedOrder] = OrderedDict()
+        self._capacity = capacity
+
+    def get(self, order_id: int) -> ClosedOrder | None:
+        return self._orders.get(order_id)
+
+    def record(self, events: Iterable[Event], engine: MatchingEngine) -> None:
+        triggered: set[int] = set()
+        for e in events:
+            if type(e) is Trade:
+                if not e.maker_remaining:
+                    self._close(e.maker_order_id, ClosedOrder(e.maker_account, "filled", 0))
+                if not e.taker_remaining:
+                    self._close(e.taker_order_id, ClosedOrder(e.taker_account, "filled", 0))
+            elif type(e) is OrderCancelled:
+                self._close(e.order_id, ClosedOrder(e.account, "cancelled", e.remaining))
+            elif type(e) is OrderTriggered:
+                triggered.add(e.order_id)
+            elif type(e) is OrderRejected and e.reason not in _NOT_AN_OUTCOME:
+                # Only a new order (its id is the seq) or a fired stop can end this way.
+                is_new = e.order_id == e.seq or e.order_id in triggered
+                if is_new and e.order_id not in engine.book.orders:
+                    self._close(e.order_id, ClosedOrder(e.account, "rejected", 0))
+
+    def _close(self, order_id: int, order: ClosedOrder) -> None:
+        self._orders[order_id] = order
+        if len(self._orders) > self._capacity:
+            self._orders.popitem(last=False)
+
+
+class Candle(msgspec.Struct, frozen=True):
+    start: int  # ns since the epoch, a multiple of the interval
+    open: int  # prices in ticks
+    high: int
+    low: int
+    close: int
+    volume: int  # lots
+    trades: int
+
+    def add(self, later: Candle) -> Candle:
+        """This candle extended by one that follows it."""
+        return Candle(
+            self.start,
+            self.open,
+            max(self.high, later.high),
+            min(self.low, later.low),
+            later.close,
+            self.volume + later.volume,
+            self.trades + later.trades,
+        )
+
+
+class TradeHistory:
+    """The newest trades, and one-minute candles from which longer ones are built."""
+
+    def __init__(self, trades_kept: int = TRADES_KEPT, minutes_kept: int = MINUTES_KEPT) -> None:
+        self._trades: deque[Trade] = deque(maxlen=trades_kept)
+        self._minutes: deque[Candle] = deque(maxlen=minutes_kept)
+
+    def record(self, events: Iterable[Event]) -> None:
+        for e in events:
+            if type(e) is not Trade:
+                continue
+            self._trades.append(e)
+            start = e.ts - e.ts % MINUTE_NS
+            candle = Candle(start, e.price, e.price, e.price, e.price, e.qty, 1)
+            # The sequencer's timestamps never go back, so only the last one can be open.
+            if self._minutes and self._minutes[-1].start == start:
+                self._minutes[-1] = self._minutes[-1].add(candle)
+            else:
+                self._minutes.append(candle)
+
+    def recent(self, limit: int) -> list[Trade]:
+        """Up to ``limit`` newest trades, oldest first."""
+        return list(itertools.islice(reversed(self._trades), limit))[::-1]
+
+    def candles(self, width_ns: int, limit: int) -> list[Candle]:
+        """Up to ``limit`` newest candles of ``width_ns`` (a multiple of a minute)."""
+        out: list[Candle] = []
+        for minute in self._minutes:
+            start = minute.start - minute.start % width_ns
+            if out and out[-1].start == start:
+                out[-1] = out[-1].add(minute)
+            else:
+                out.append(msgspec.structs.replace(minute, start=start))
+        return out[-limit:]

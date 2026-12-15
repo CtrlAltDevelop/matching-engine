@@ -245,7 +245,8 @@ def order_outcome(order: NewOrder, events: list[Event]) -> tuple[OrderStatus, in
         # a stop fired by this command can be rejected too: that is not this order's outcome
         if isinstance(e, OrderRejected) and e.order_id == order.order_id:
             return "rejected", 0
-        if isinstance(e, Trade) and e.taker_order_id == order.order_id:
+        # maker too: a stop fired by this command can take what this order left resting
+        if isinstance(e, Trade) and order.order_id in (e.taker_order_id, e.maker_order_id):
             filled += e.qty
         elif isinstance(e, OrderCancelled) and e.order_id == order.order_id:
             status = "cancelled"

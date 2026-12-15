@@ -3,6 +3,8 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
+    assignees:
+      - CtrlAltDevelop
     directory: "/"
     target-branch: develop
     schedule:
@@ -14,6 +16,8 @@ updates:
   # uv.lock and pyproject.toml. After a bump, regenerate requirements.txt
   # with `make requirements` so CI audits the same pins.
   - package-ecosystem: uv
+    assignees:
+      - CtrlAltDevelop
     directory: "/"
     target-branch: develop
     schedule:
@@ -26,6 +30,8 @@ updates:
       - dependency-name: pydantic-core
 
   - package-ecosystem: docker
+    assignees:
+      - CtrlAltDevelop
     directory: "/"
     target-branch: develop
     schedule:

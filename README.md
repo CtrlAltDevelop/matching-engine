@@ -14,7 +14,7 @@ A price-time priority order book that matches deterministically, survives a
 crash with every acknowledged order intact, and publishes measured numbers
 rather than claimed ones.
 
-**[Landing page →](https://ctrlaltdevelop.github.io/matching-engine/)**
+**[Landing page →](https://ctrlaltdev.me/matching-engine/)**
 
 - **Deterministic:** no clock or randomness inside the engine. The same log
   always rebuilds the same book, down to queue position, checked by a state

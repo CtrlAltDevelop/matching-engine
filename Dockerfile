@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-FROM python:3.15-slim AS build
-COPY --from=ghcr.io/astral-sh/uv:0.12 /uv /usr/local/bin/uv
+FROM python:3.15.3-slim AS build
+COPY --from=ghcr.io/astral-sh/uv:0.13 /uv /usr/local/bin/uv
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 # Dependencies first, so a source change does not reinstall them.
@@ -9,7 +9,7 @@ RUN uv sync --frozen --no-dev --extra gateway --no-install-project
 COPY src ./src
 RUN uv sync --frozen --no-dev --extra gateway --no-editable
 
-FROM python:3.15-slim
+FROM python:3.15.3-slim
 RUN useradd --system --uid 10001 --home-dir /nonexistent engine \
     && mkdir /data && chown engine /data
 COPY --from=build /app/.venv /app/.venv

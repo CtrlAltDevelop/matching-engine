@@ -16,7 +16,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from matching_engine.book import Depth
 from matching_engine.domain import (
+    MAX_CLIENT_ORDER_ID,
     MAX_INT64,
+    MarketMode,
     NewOrder,
     OrderType,
     ReplaceOrder,
@@ -50,6 +52,12 @@ class OrderRequest(BaseModel):
         default=None, description="Makes this a stop order, triggered by the last trade price"
     )
 
+    client_order_id: str | None = Field(
+        default=None,
+        pattern=rf"^[A-Za-z0-9._:-]{{1,{MAX_CLIENT_ORDER_ID}}}$",
+        description="Idempotency key: resending the same order returns the first answer",
+    )
+
     def to_command(self, spec: MarketSpec, order_id: int) -> NewOrder:
         """Convert to engine units. Raises ``ValueError`` for off-grid or missing values."""
         if self.type is OrderType.LIMIT:
@@ -73,6 +81,7 @@ class OrderRequest(BaseModel):
             self.post_only,
             self.self_trade_prevention,
             0 if self.stop_price is None else spec.to_ticks(self.stop_price),
+            self.client_order_id or "",
         )
 
 
@@ -102,6 +111,7 @@ class OrderResponse(BaseModel):
     status: OrderStatus
     filled_quantity: str
     events: list[dict[str, Any]]
+    duplicate: bool = False  # this answers an earlier order with the same client_order_id
 
 
 class CancelResponse(BaseModel):
@@ -111,6 +121,68 @@ class CancelResponse(BaseModel):
     events: list[dict[str, Any]]
 
 
+class OrderState(BaseModel):
+    order_id: int
+    status: Literal["resting", "pending", "filled", "cancelled", "rejected"]
+    side: Side | None = None  # side and prices are only known while the order is open
+    price: str | None = None
+    stop_price: str | None = None
+    quantity: str  # open quantity; for a closed order, what was left unfilled
+
+
+class OpenOrdersResponse(BaseModel):
+    symbol: str
+    seq: int
+    orders: list[OrderState]
+
+
+class MassCancelResponse(BaseModel):
+    seq: int
+    cancelled: list[int]
+    events: list[dict[str, Any]]
+
+
+class PublicTrade(BaseModel):
+    trade_id: int
+    seq: int
+    ts: int
+    price: str
+    qty: str
+    taker_side: Side
+
+
+class TradesResponse(BaseModel):
+    symbol: str
+    trades: list[PublicTrade]
+
+
+Interval = Literal["1m", "5m", "15m", "1h", "4h", "1d"]
+INTERVAL_MINUTES: dict[Interval, int] = {
+    "1m": 1,
+    "5m": 5,
+    "15m": 15,
+    "1h": 60,
+    "4h": 240,
+    "1d": 1440,
+}
+
+
+class CandleView(BaseModel):
+    start_ts: int
+    open: str
+    high: str
+    low: str
+    close: str
+    volume: str
+    trades: int
+
+
+class CandlesResponse(BaseModel):
+    symbol: str
+    interval: Interval
+    candles: list[CandleView]
+
+
 class MarketInfo(BaseModel):
     symbol: str
     tick_size: str
@@ -118,6 +190,7 @@ class MarketInfo(BaseModel):
     last_seq: int
     best_bid: str | None
     best_ask: str | None
+    mode: MarketMode
 
 
 class DepthResponse(BaseModel):
@@ -169,9 +242,11 @@ def order_outcome(order: NewOrder, events: list[Event]) -> tuple[OrderStatus, in
     if order.stop_price and not any(isinstance(e, OrderTriggered) for e in events):
         return ("rejected", 0) if isinstance(events[0], OrderRejected) else ("pending", 0)
     for e in events:
-        if isinstance(e, OrderRejected):
+        # a stop fired by this command can be rejected too: that is not this order's outcome
+        if isinstance(e, OrderRejected) and e.order_id == order.order_id:
             return "rejected", 0
-        if isinstance(e, Trade) and e.taker_order_id == order.order_id:
+        # maker too: a stop fired by this command can take what this order left resting
+        if isinstance(e, Trade) and order.order_id in (e.taker_order_id, e.maker_order_id):
             filled += e.qty
         elif isinstance(e, OrderCancelled) and e.order_id == order.order_id:
             status = "cancelled"

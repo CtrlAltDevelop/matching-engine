@@ -253,3 +253,37 @@ def test_a_full_queue_refuses_new_work_instead_of_growing(tmp_path: Path) -> Non
 
 def test_health(client: TestClient) -> None:
     assert client.get("/healthz").json() == {"status": "ok"}
+
+
+def test_a_rejected_triggered_stop_does_not_reject_the_order_that_fired_it(
+    client: TestClient,
+) -> None:
+    order(
+        client,
+        account=3,
+        side="buy",
+        type="market",
+        quantity="5",
+        stop_price="100",
+        time_in_force="fok",
+    )
+    order(client, account=2, side="sell", price="100", quantity="1")
+    body = {"side": "buy", "price": "100", "quantity": "1", "client_order_id": "a"}
+
+    first = order(client, **body).json()
+    retry = order(client, **body).json()
+
+    assert any(e.get("reason") == "fok_not_fillable" for e in first["events"])
+    assert (first["status"], first["filled_quantity"]) == ("filled", "1.000")
+    assert retry == {**first, "duplicate": True}
+
+
+def test_fills_taken_by_a_stop_fired_in_the_same_command_are_reported(
+    client: TestClient,
+) -> None:
+    order(client, account=3, side="sell", type="market", quantity="1", stop_price="100")
+    order(client, account=2, side="sell", price="100", quantity="0.4")
+
+    body = order(client, side="buy", price="100", quantity="1").json()
+
+    assert (body["status"], body["filled_quantity"]) == ("filled", "1.000")

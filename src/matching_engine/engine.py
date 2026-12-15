@@ -10,24 +10,30 @@ from __future__ import annotations
 
 import hashlib
 import struct
+from collections import OrderedDict
 
 import msgspec
 
 from matching_engine.book import BookEntry, BookSide, OrderBook, RestingOrder
 from matching_engine.domain import (
     MAX_INT64,
+    CancelAll,
     CancelOrder,
+    Command,
+    MarketMode,
     NewOrder,
     OrderType,
     ReplaceOrder,
     SelfTradePrevention,
     SequencedCommand,
+    SetMode,
     Side,
     TimeInForce,
 )
 from matching_engine.events import (
     CancelReason,
     Event,
+    ModeChanged,
     OrderAccepted,
     OrderCancelled,
     OrderRejected,
@@ -45,11 +51,22 @@ _HASH_COUNTERS = struct.Struct("<QQq")
 _HASH_ORDER = struct.Struct("<QQ?qq")
 _TIF_ORDER = tuple(TimeInForce)
 _STP_ORDER = tuple(SelfTradePrevention)
+_OPEN = MarketMode.OPEN  # bound once: an enum member lookup costs on the hot path
+# How many client order ids a market remembers, oldest dropped first. Replay depends on it,
+# so it is part of the log format, not a setting.
+CLIENT_ID_WINDOW = 100_000
 _HASH_STOP = struct.Struct("<QQ?qqqBBB")
 
 
 class SequenceError(ValueError):
     """A command arrived with a sequence number that is not the next one."""
+
+
+class ClientOrder(msgspec.Struct, frozen=True):
+    """What a client order id first did, so a retry can be given the same answer."""
+
+    order: NewOrder
+    events: list[Event]
 
 
 class EngineState(msgspec.Struct, frozen=True):
@@ -60,20 +77,32 @@ class EngineState(msgspec.Struct, frozen=True):
     orders: list[BookEntry]
     last_trade_price: int = 0  # 0: nothing has traded yet, so no stop can trigger
     stops: list[NewOrder] = []  # parked stop orders, in arrival order
+    client_orders: list[ClientOrder] = []  # oldest first
+    mode: MarketMode = MarketMode.OPEN
 
 
 class MatchingEngine:
-    __slots__ = ("book", "last_seq", "last_trade_price", "next_trade_id", "stops")
+    __slots__ = (
+        "book",
+        "client_orders",
+        "last_seq",
+        "last_trade_price",
+        "mode",
+        "next_trade_id",
+        "stops",
+    )
 
     def __init__(self) -> None:
         self.book = OrderBook()
         self.last_seq = 0
         self.next_trade_id = 1
         self.last_trade_price = 0
+        self.mode = MarketMode.OPEN
         # Parked stops in arrival order (dict order), keyed by order id. Triggered in that
         # order. ponytail: every trade scans all stops, O(stops); index by stop price if
         # parked stops ever number in the thousands.
         self.stops: dict[int, NewOrder] = {}
+        self.client_orders: OrderedDict[tuple[int, str], ClientOrder] = OrderedDict()
 
     @classmethod
     def restore(cls, state: EngineState) -> MatchingEngine:
@@ -87,6 +116,10 @@ class MatchingEngine:
         engine.next_trade_id = state.next_trade_id
         engine.last_trade_price = state.last_trade_price
         engine.stops = {o.order_id: o for o in state.stops}
+        engine.mode = state.mode
+        engine.client_orders.update(
+            ((c.order.account, c.order.client_order_id), c) for c in state.client_orders
+        )
         add = engine.book.add
         for e in state.orders:
             add(RestingOrder(e.order_id, e.account, e.side, e.price, e.qty))
@@ -99,6 +132,8 @@ class MatchingEngine:
             list(self.book.entries()),
             self.last_trade_price,
             list(self.stops.values()),
+            list(self.client_orders.values()),
+            self.mode,
         )
 
     def state_hash(self) -> str:
@@ -129,6 +164,10 @@ class MatchingEngine:
                     _STP_ORDER.index(o.stp),
                 )
             )
+        if self.client_orders:  # skipped when empty, so older snapshots' hashes still match
+            digest.update(msgspec.msgpack.encode(list(self.client_orders.values())))
+        if self.mode is not MarketMode.OPEN:
+            digest.update(self.mode.encode())
         return digest.hexdigest()
 
     def process(self, sc: SequencedCommand) -> list[Event]:
@@ -138,6 +177,16 @@ class MatchingEngine:
             raise SequenceError(f"seq {seq} is not after {self.last_seq}")
         self.last_seq = seq
         cmd = sc.command
+        key = None
+        if type(cmd) is NewOrder and cmd.client_order_id:
+            key = (cmd.account, cmd.client_order_id)
+            if key in self.client_orders:
+                reason = RejectReason.DUPLICATE_CLIENT_ORDER_ID
+                return [OrderRejected(seq, sc.ts, cmd.order_id, cmd.account, reason)]
+        if self.mode is not _OPEN:
+            refused = self._refused_by_mode(cmd, seq, sc.ts)
+            if refused is not None:
+                return [refused]
         if type(cmd) is NewOrder:
             events = (
                 self._park_stop(cmd, seq, sc.ts)
@@ -146,12 +195,35 @@ class MatchingEngine:
             )
         elif type(cmd) is CancelOrder:
             events = self._cancel(cmd, seq, sc.ts)
+        elif type(cmd) is CancelAll:
+            events = self._cancel_all(cmd, seq, sc.ts)
+        elif type(cmd) is SetMode:
+            self.mode = cmd.mode
+            events = [ModeChanged(seq, sc.ts, cmd.mode)]
         else:
             assert type(cmd) is ReplaceOrder
             events = self._replace(cmd, seq, sc.ts)
         if self.stops:
             self._trigger_stops(events, seq, sc.ts)
+        if key is not None:
+            assert type(cmd) is NewOrder
+            self.client_orders[key] = ClientOrder(cmd, list(events))
+            if len(self.client_orders) > CLIENT_ID_WINDOW:
+                self.client_orders.popitem(last=False)
         return events
+
+    def _refused_by_mode(self, cmd: Command, seq: int, ts: int) -> OrderRejected | None:
+        """The rejection for a command the current mode does not allow, else ``None``."""
+        if isinstance(cmd, SetMode):
+            return None
+        if self.mode is MarketMode.HALTED:
+            reason = RejectReason.MARKET_HALTED
+        elif isinstance(cmd, CancelOrder | CancelAll):
+            return None
+        else:
+            reason = RejectReason.CANCEL_ONLY
+        order_id = 0 if isinstance(cmd, CancelAll) else cmd.order_id
+        return OrderRejected(seq, ts, order_id, cmd.account, reason)
 
     def _park_stop(self, o: NewOrder, seq: int, ts: int) -> list[Event]:
         reason = self._validate(o)
@@ -378,6 +450,16 @@ class MatchingEngine:
                 seq, ts, order.order_id, order.account, order.remaining, CancelReason.USER
             )
         ]
+
+    def _cancel_all(self, c: CancelAll, seq: int, ts: int) -> list[Event]:
+        # Priority order, not dict order: a restored engine must emit the same event list.
+        # shortcut: scans every resting order; index by account if books get deep.
+        ids = [e.order_id for e in self.book.entries() if e.account == c.account]
+        ids += [o.order_id for o in self.stops.values() if o.account == c.account]
+        events: list[Event] = []
+        for order_id in ids:
+            events += self._cancel(CancelOrder(order_id, c.account), seq, ts)
+        return events
 
     def _replace(self, r: ReplaceOrder, seq: int, ts: int) -> list[Event]:
         order = self.book.orders.get(r.order_id)

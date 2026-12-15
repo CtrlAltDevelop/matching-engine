@@ -8,6 +8,40 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-15
+
+### Added
+
+- `client_order_id` on new orders: resending the same order returns the first answer instead of
+  placing a second order. Stored as WAL record kind 5 and in snapshots; older
+  releases cannot read a log that contains it.
+- Halt and cancel-only modes, set on `POST /admin/markets/{symbol}/mode`. Off
+  unless `ME_ADMIN_TOKEN` is set. Logged as WAL record kind 7, so a halt
+  survives a restart. `GET /markets` gains `mode`.
+- `matching-engine export`: the WAL, optionally with replayed events, as JSON
+  lines. Read-only.
+- Recent public trades and candles, `GET /markets/{symbol}/trades` and
+  `/candles`. In memory only: lost on restart.
+- Opt-in incremental L2 feed, `WS /markets/{symbol}/ws?feed=incremental`, with a
+  gap-free `feed_seq`. The default feed is unchanged.
+- `GET /metrics` in the Prometheus text format.
+- Optional price bands (`ME_PRICE_BAND_PCT`) and maximum order size
+  (`ME_MAX_ORDER_QTY`), both off by default.
+- Atomic mass cancel by account, `DELETE /markets/{symbol}/orders?account=`
+  (`ME_ACCOUNT_API=1`). WAL record kind 6.
+- Open-orders and order-status queries, parked stops included
+  (`ME_ACCOUNT_API=1`).
+- Account execution feed, `WS /markets/{symbol}/accounts/{account}/ws`: fills
+  and triggered stops. Off unless `ME_ACCOUNT_API=1`.
+
+### Changed
+
+- Support Python 3.12 or newer again; CI, the Docker image and local
+  development use 3.15.3.
+- Upgrade dependencies to their latest releases and raise the lower bounds to
+  match, including fastapi 0.168.0, uvicorn 0.56.0, hatchling 1.33.0 and the
+  uv 0.13 build image.
+
 ## [0.2.3] — 2026-12-08
 
 ### Changed
@@ -112,7 +146,8 @@ cannot read the previous release's files is a major version.
 - Golden, property-based, replay, crash (killed subprocess) and gateway tests;
   engine, recovery and end-to-end benchmarks.
 
-[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.0...v0.2.1

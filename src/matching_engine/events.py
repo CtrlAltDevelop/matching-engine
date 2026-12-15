@@ -12,7 +12,7 @@ from enum import StrEnum
 
 import msgspec
 
-from matching_engine.domain import OrderType, Side, TimeInForce
+from matching_engine.domain import MarketMode, OrderType, Side, TimeInForce
 
 
 class RejectReason(StrEnum):
@@ -24,6 +24,9 @@ class RejectReason(StrEnum):
     POST_ONLY_WOULD_CROSS = "post_only_would_cross"
     UNKNOWN_ORDER = "unknown_order"
     NOT_ORDER_OWNER = "not_order_owner"
+    DUPLICATE_CLIENT_ORDER_ID = "duplicate_client_order_id"
+    CANCEL_ONLY = "cancel_only"
+    MARKET_HALTED = "market_halted"
 
 
 class CancelReason(StrEnum):
@@ -102,4 +105,18 @@ class OrderRejected(msgspec.Struct, frozen=True, gc=False, tag="order_rejected")
     reason: RejectReason
 
 
-type Event = OrderAccepted | Trade | OrderCancelled | OrderReplaced | OrderTriggered | OrderRejected
+class ModeChanged(msgspec.Struct, frozen=True, gc=False, tag="mode_changed"):
+    seq: int
+    ts: int
+    mode: MarketMode
+
+
+type Event = (
+    OrderAccepted
+    | Trade
+    | OrderCancelled
+    | OrderReplaced
+    | OrderTriggered
+    | OrderRejected
+    | ModeChanged
+)

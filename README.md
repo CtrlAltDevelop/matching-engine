@@ -1,20 +1,25 @@
 # Matching Engine
 
-[![CI](https://github.com/CtrlAltDevelop/matching-engine/actions/workflows/ci.yml/badge.svg "Lint, type-check, tests and security scan on main")](https://github.com/CtrlAltDevelop/matching-engine/actions/workflows/ci.yml)
+<p align="center">
+  <a href="https://ctrlaltdev.me/matching-engine/">
+    <img src="https://img.shields.io/badge/WEBSITE-Take_the_tour-0175C2?style=for-the-badge&logo=python&logoColor=white&labelColor=0F172A" alt="Website: take the tour" height="44">
+  </a>
+</p>
+
+[![CI](https://github.com/CtrlAltDevelop/matching-engine/actions/workflows/ci.yml/badge.svg?branch=main "Tests on main")](https://github.com/CtrlAltDevelop/matching-engine/actions/workflows/ci.yml?query=branch%3Amain)
 [![PyPI](https://img.shields.io/pypi/v/matching-engine "Latest version on PyPI")](https://pypi.org/project/matching-engine/)
+[![downloads](https://img.shields.io/pypi/dm/matching-engine)](https://pypistats.org/packages/matching-engine)
 [![Release](https://img.shields.io/github/v/release/CtrlAltDevelop/matching-engine "Latest GitHub release")](https://github.com/CtrlAltDevelop/matching-engine/releases)
 [![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue "Supported Python versions")](pyproject.toml)
 [![Typed: mypy strict](https://img.shields.io/badge/typed-mypy%20--strict-2a6db2 "Checked with mypy --strict")](pyproject.toml)
 ![FastAPI](https://img.shields.io/badge/fastapi-%E2%89%A50.168-009688)
 ![Docker](https://img.shields.io/badge/docker-compose-2496ED)
-[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg "BSD-3-Clause licensed")](LICENSE)
-[![last commit](https://img.shields.io/github/last-commit/CtrlAltDevelop/matching-engine)](https://github.com/CtrlAltDevelop/matching-engine/commits/main)
+[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg "BSD-3-Clause licensed")](https://github.com/CtrlAltDevelop/matching-engine/blob/main/LICENSE)
+[![last commit](https://img.shields.io/github/last-commit/CtrlAltDevelop/matching-engine/main)](https://github.com/CtrlAltDevelop/matching-engine/commits/main)
 
 A price-time priority order book that matches deterministically, survives a
 crash with every acknowledged order intact, and publishes measured numbers
 rather than claimed ones.
-
-**[Landing page →](https://ctrlaltdev.me/matching-engine/)**
 
 - **Deterministic:** no clock or randomness inside the engine. The same log
   always rebuilds the same book, down to queue position, checked by a state
@@ -395,4 +400,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Changes a
 
 ## License
 
-[BSD-3-Clause](LICENSE) © 2026 Mohammad Zarif
+[BSD-3-Clause](https://github.com/CtrlAltDevelop/matching-engine/blob/main/LICENSE) © 2026 Mohammad Zarif

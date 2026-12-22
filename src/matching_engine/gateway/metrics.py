@@ -12,7 +12,12 @@ from matching_engine.gateway.worker import MarketWorker
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
-_MODE_VALUE = {MarketMode.OPEN: 0, MarketMode.CANCEL_ONLY: 1, MarketMode.HALTED: 2}
+_MODE_VALUE = {
+    MarketMode.OPEN: 0,
+    MarketMode.CANCEL_ONLY: 1,
+    MarketMode.HALTED: 2,
+    MarketMode.AUCTION: 3,
+}
 
 _METRICS: tuple[tuple[str, str, str, Callable[[MarketWorker], int]], ...] = (
     ("me_commands_total", "counter", "Commands sequenced and applied.", lambda w: w.commands),
@@ -33,7 +38,7 @@ _METRICS: tuple[tuple[str, str, str, Callable[[MarketWorker], int]], ...] = (
     (
         "me_market_mode",
         "gauge",
-        "0 open, 1 cancel-only, 2 halted.",
+        "0 open, 1 cancel-only, 2 halted, 3 auction.",
         lambda w: _MODE_VALUE[w.engine.mode],
     ),
     ("me_market_failed", "gauge", "1 once a market has stopped.", lambda w: int(bool(w.failure))),

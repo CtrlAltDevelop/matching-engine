@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -29,7 +30,7 @@ import msgspec
 from matching_engine.domain import SequencedCommand
 from matching_engine.engine import MatchingEngine
 from matching_engine.events import Event
-from matching_engine.snapshot import SnapshotError, read_snapshot, write_snapshot
+from matching_engine.snapshot import SnapshotError, is_intact, read_snapshot, write_snapshot
 from matching_engine.wal import SegmentReader, SegmentWriter, TornTail, WalCorruptionError
 
 log = logging.getLogger(__name__)
@@ -48,16 +49,18 @@ class RecoveryReport(msgspec.Struct, frozen=True):
 
 
 class Journal:
-    def __init__(self, root: Path, *, fsync: bool = True, keep_snapshots: int = 2) -> None:
+    def __init__(
+        self, root: Path, *, fsync: bool = True, keep_snapshots: int = 2, history_seconds: int = 0
+    ) -> None:
         if keep_snapshots < 1:
             raise ValueError("keep at least one snapshot")
         self.root = root
         self.fsync = fsync
         self.keep_snapshots = keep_snapshots
+        self.history_seconds = history_seconds  # also keep any log written this recently
         self.wal_dir = root / "wal"
         self.snapshot_dir = root / "snapshots"
-        self.wal_dir.mkdir(parents=True, exist_ok=True)
-        self.snapshot_dir.mkdir(parents=True, exist_ok=True)
+        self._corrupt: set[Path] = set()  # failed to verify: never counted when pruning
         self._writer: SegmentWriter | None = None
         self._segment_first_seq = 0
 
@@ -96,6 +99,7 @@ class Journal:
             except SnapshotError as exc:
                 log.error("skipping snapshot: %s", exc)
                 rejected.append(path.name)
+                self._corrupt.add(path)
                 continue
             return engine, snap.last_ts, rejected
         return MatchingEngine(), 0, rejected
@@ -104,6 +108,8 @@ class Journal:
 
     def open(self, next_seq: int) -> None:
         """Start appending after recovery: onto the newest segment, or a new one."""
+        self.wal_dir.mkdir(parents=True, exist_ok=True)
+        self.snapshot_dir.mkdir(parents=True, exist_ok=True)
         segments = self._segments()
         if segments:
             self._segment_first_seq, path = segments[-1]
@@ -129,6 +135,7 @@ class Journal:
         """
         assert self._writer is not None
         write_snapshot(self._snapshot_path(seq), blob, fsync=self.fsync)
+        self._corrupt.discard(self._snapshot_path(seq))
         if self._segment_first_seq != seq + 1:
             self._writer.close()
             self._segment_first_seq = seq + 1
@@ -142,14 +149,52 @@ class Journal:
 
     def _prune(self) -> None:
         """Drop snapshots beyond the retention count and segments none of them need."""
-        snapshots = self._snapshots()
-        for _, path in snapshots[: -self.keep_snapshots]:
-            path.unlink()
+        # A damaged file is no fallback: it must not take a good snapshot's place.
+        snapshots = [
+            (seq, path)
+            for seq, path in self._snapshots()
+            if path not in self._corrupt and is_intact(path)
+        ]
+        if not snapshots:
+            return
+        newest = {path for _, path in snapshots[-self.keep_snapshots :]}
         oldest_kept = snapshots[-self.keep_snapshots :][0][0]
+        if self.history_seconds:
+            snapshots, horizon = self._history_anchors(snapshots, newest)
+            oldest_kept = min(horizon, oldest_kept)
+        for seq, path in snapshots:
+            if path not in newest and (not self.history_seconds or seq < oldest_kept):
+                path.unlink()
         segments = self._segments()
         for (_, path), (next_first, _) in itertools.pairwise(segments):
             if next_first - 1 <= oldest_kept:
                 path.unlink()
+
+    def _history_anchors(
+        self, snapshots: list[tuple[int, Path]], newest: set[Path]
+    ) -> tuple[list[tuple[int, Path]], int]:
+        """Thin older snapshots to a few spread over the history window.
+
+        Replay has to start from a snapshot, so one older than the window is
+        kept with all the log after it. Returns the survivors and that one's
+        seq (0 while none is old enough, so no log is dropped).
+        """
+        spacing = self.history_seconds / 7
+        cutoff = time.time() - self.history_seconds
+        kept: list[tuple[int, Path]] = []
+        last = float("-inf")
+        horizon = 0
+        for seq, path in snapshots:
+            written = path.stat().st_mtime
+            if written - last >= spacing:
+                last = written
+            elif path not in newest:
+                path.unlink()
+                continue
+            kept.append((seq, path))
+            if written < cutoff:
+                horizon = seq
+        return kept, horizon
 
     # -- layout -------------------------------------------------------------
 

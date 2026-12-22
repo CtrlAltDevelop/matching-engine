@@ -56,7 +56,16 @@ def write_snapshot(path: Path, blob: bytes, *, fsync: bool = True) -> None:
         fsync_directory(path.parent)
 
 
-def read_snapshot(path: Path) -> tuple[MatchingEngine, Snapshot]:
+def is_intact(path: Path) -> bool:
+    """Whether the file's framing and checksum hold. Far cheaper than loading it."""
+    try:
+        _body(path)
+    except SnapshotError:
+        return False
+    return True
+
+
+def _body(path: Path) -> bytes:
     data = path.read_bytes()
     head = len(MAGIC) + _HEADER.size
     if len(data) < head or data[: len(MAGIC)] != MAGIC:
@@ -65,6 +74,11 @@ def read_snapshot(path: Path) -> tuple[MatchingEngine, Snapshot]:
     body = data[head:]
     if len(body) != length or zlib.crc32(body) != crc:
         raise SnapshotError(f"{path}: checksum or length mismatch")
+    return body
+
+
+def read_snapshot(path: Path) -> tuple[MatchingEngine, Snapshot]:
+    body = _body(path)
     try:
         snap = msgspec.msgpack.decode(body, type=Snapshot)
     except msgspec.DecodeError as exc:

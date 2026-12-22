@@ -44,6 +44,7 @@ from matching_engine.domain import (
     CancelAll,
     CancelOrder,
     Command,
+    ExpireOrders,
     MarketMode,
     NewOrder,
     OrderType,
@@ -69,11 +70,16 @@ _REPLACE = struct.Struct("<BQqQQqq")
 _NEW_STOP = struct.Struct("<BQqQQBBBBqqq")
 # a NewOrder with a client order id: the _NEW_STOP layout (stop_price may be 0), then the
 # id's ASCII bytes to the end of the payload
+# a NewOrder with an iceberg, expiry or trail: the _NEW_STOP layout, then display_qty,
+# expire_at, trail, then the client order id's bytes (none if it has no id)
+_NEW_EXT = struct.Struct("<BQqQQBBBBqqqqqq")
+# kind, seq, ts
+_EXPIRE = struct.Struct("<BQq")
 # kind, seq, ts, account
 _CANCEL_ALL = struct.Struct("<BQqQ")
 # kind, seq, ts, mode
 _SET_MODE = struct.Struct("<BQqB")
-_MAX_PAYLOAD = max(_NEW.size, _CANCEL.size, _REPLACE.size, _NEW_STOP.size + MAX_CLIENT_ORDER_ID)
+_MAX_PAYLOAD = max(_NEW.size, _CANCEL.size, _REPLACE.size, _NEW_EXT.size + MAX_CLIENT_ORDER_ID)
 
 _KIND_NEW = 1
 _KIND_CANCEL = 2
@@ -82,6 +88,8 @@ _KIND_NEW_STOP = 4
 _KIND_NEW_CLIENT_ID = 5
 _KIND_CANCEL_ALL = 6
 _KIND_SET_MODE = 7
+_KIND_NEW_EXT = 8
+_KIND_EXPIRE = 9
 _FLAG_POST_ONLY = 0x01
 
 # Enum <-> byte code tables. Codes are positions in these tuples, so new
@@ -95,7 +103,7 @@ _STPS = (
     SelfTradePrevention.CANCEL_MAKER,
     SelfTradePrevention.CANCEL_BOTH,
 )
-_MODES = (MarketMode.OPEN, MarketMode.CANCEL_ONLY, MarketMode.HALTED)
+_MODES = (MarketMode.OPEN, MarketMode.CANCEL_ONLY, MarketMode.HALTED, MarketMode.AUCTION)
 _MODE_CODE = {m: i for i, m in enumerate(_MODES)}
 _SIDE_CODE = {m: i for i, m in enumerate(_SIDES)}
 _TYPE_CODE = {m: i for i, m in enumerate(_TYPES)}
@@ -131,10 +139,13 @@ def encode(sc: SequencedCommand) -> bytes:
             cmd.price,
             cmd.qty,
         )
-        if cmd.client_order_id:
-            client_id = cmd.client_order_id.encode("ascii")
-            if len(client_id) > MAX_CLIENT_ORDER_ID:
-                raise ValueError(f"client_order_id is longer than {MAX_CLIENT_ORDER_ID} bytes")
+        client_id = cmd.client_order_id.encode("ascii")
+        if len(client_id) > MAX_CLIENT_ORDER_ID:
+            raise ValueError(f"client_order_id is longer than {MAX_CLIENT_ORDER_ID} bytes")
+        if cmd.display_qty or cmd.expire_at or cmd.trail:
+            extra = (cmd.stop_price, cmd.display_qty, cmd.expire_at, cmd.trail)
+            payload = _NEW_EXT.pack(_KIND_NEW_EXT, *fields, *extra) + client_id
+        elif client_id:
             head = _NEW_STOP.pack(_KIND_NEW_CLIENT_ID, *fields, cmd.stop_price)
             payload = head + client_id
         elif cmd.stop_price:
@@ -145,6 +156,8 @@ def encode(sc: SequencedCommand) -> bytes:
         payload = _CANCEL.pack(_KIND_CANCEL, sc.seq, sc.ts, cmd.order_id, cmd.account)
     elif type(cmd) is CancelAll:
         payload = _CANCEL_ALL.pack(_KIND_CANCEL_ALL, sc.seq, sc.ts, cmd.account)
+    elif type(cmd) is ExpireOrders:
+        payload = _EXPIRE.pack(_KIND_EXPIRE, sc.seq, sc.ts)
     elif type(cmd) is SetMode:
         payload = _SET_MODE.pack(_KIND_SET_MODE, sc.seq, sc.ts, _MODE_CODE[cmd.mode])
     else:
@@ -158,24 +171,32 @@ def encode(sc: SequencedCommand) -> bytes:
 
 def decode(payload: bytes) -> SequencedCommand:
     kind = payload[0]
-    has_client_id = (
-        kind == _KIND_NEW_CLIENT_ID
-        and _NEW_STOP.size < len(payload) <= _NEW_STOP.size + MAX_CLIENT_ORDER_ID
+    layout = {_KIND_NEW_CLIENT_ID: _NEW_STOP, _KIND_NEW_EXT: _NEW_EXT}.get(kind)
+    has_tail = layout is not None and (
+        layout.size + (kind == _KIND_NEW_CLIENT_ID)
+        <= len(payload)
+        <= layout.size + MAX_CLIENT_ORDER_ID
     )
     if (
-        has_client_id
+        has_tail
         or (kind == _KIND_NEW and len(payload) == _NEW.size)
         or (kind == _KIND_NEW_STOP and len(payload) == _NEW_STOP.size)
     ):
-        stop_price = 0
+        stop_price = display_qty = expire_at = trail = 0
         client_id = ""
-        if kind != _KIND_NEW:
+        if kind == _KIND_NEW:
+            _, seq, ts, oid, account, side, otype, tif_stp, flags, price, qty = _NEW.unpack(payload)
+        elif kind == _KIND_NEW_EXT:
+            (_, seq, ts, oid, account, side, otype, tif_stp, flags, price, qty, *extra) = (
+                _NEW_EXT.unpack_from(payload)
+            )
+            stop_price, display_qty, expire_at, trail = extra
+            client_id = payload[_NEW_EXT.size :].decode("ascii")
+        else:
             _, seq, ts, oid, account, side, otype, tif_stp, flags, price, qty, stop_price = (
                 _NEW_STOP.unpack_from(payload)
             )
             client_id = payload[_NEW_STOP.size :].decode("ascii")
-        else:
-            _, seq, ts, oid, account, side, otype, tif_stp, flags, price, qty = _NEW.unpack(payload)
         command: Command = NewOrder(
             oid,
             account,
@@ -188,7 +209,13 @@ def decode(payload: bytes) -> SequencedCommand:
             _STPS[tif_stp >> 4],
             stop_price,
             client_id,
+            display_qty,
+            expire_at,
+            trail,
         )
+    elif kind == _KIND_EXPIRE and len(payload) == _EXPIRE.size:
+        _, seq, ts = _EXPIRE.unpack(payload)
+        command = ExpireOrders()
     elif kind == _KIND_SET_MODE and len(payload) == _SET_MODE.size:
         _, seq, ts, mode = _SET_MODE.unpack(payload)
         command = SetMode(_MODES[mode])

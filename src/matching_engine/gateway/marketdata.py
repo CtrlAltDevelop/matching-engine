@@ -20,7 +20,7 @@ from collections.abc import Iterable
 
 import msgspec
 
-from matching_engine.book import Depth, DepthLevel
+from matching_engine.book import CHANGED, REMOVED, Depth, DepthLevel
 from matching_engine.domain import Side
 from matching_engine.engine import MatchingEngine
 from matching_engine.events import Event, OrderTriggered, Trade
@@ -52,6 +52,8 @@ class MarketDataHub:
         self._accounts: dict[int, set[Subscriber]] = {}
         self._incremental: set[Subscriber] = set()
         self._feed_seq = 0
+        self._orders: set[Subscriber] = set()  # the L3 feed
+        self._l3_seq = 0
         self._sent: tuple[_Levels, _Levels] = ({}, {})
         self._last_depth: Depth | None = None
         self.dropped = 0  # subscribers disconnected for falling behind
@@ -59,7 +61,8 @@ class MarketDataHub:
     @property
     def subscribers(self) -> int:
         accounts = sum(len(group) for group in self._accounts.values())
-        return len(self._subscribers) + len(self._incremental) + accounts
+        public = len(self._subscribers) + len(self._incremental) + len(self._orders)
+        return public + accounts
 
     def subscribe(self, engine: MatchingEngine) -> tuple[Subscriber, str]:
         """Register a subscriber and return the depth snapshot to send it first."""
@@ -87,6 +90,28 @@ class MarketDataHub:
         }
         return subscriber, msgspec.json.encode(snapshot).decode()
 
+    def subscribe_l3(self, engine: MatchingEngine) -> tuple[Subscriber, str]:
+        """Register for per-order changes; return the whole book to send first."""
+        book = engine.book
+        # With no listener, anything left over is already part of the snapshot below.
+        if not self._orders or book.dirty is None:
+            book.dirty = {}
+        subscriber = Subscriber(self._subscriber_queue)
+        self._orders.add(subscriber)
+        snapshot = {
+            "type": "l3_snapshot",
+            "symbol": self.spec.symbol,
+            "feed_seq": self._l3_seq,
+            "seq": engine.last_seq,
+            "orders": [self._order(o.order_id, o.side, o.price, o.qty) for o in book.entries()],
+        }
+        return subscriber, msgspec.json.encode(snapshot).decode()
+
+    def _order(self, order_id: int, side: Side, price: int, qty: int) -> dict[str, object]:
+        spec = self.spec
+        shown = {"price": spec.price(price), "qty": spec.qty(qty)}
+        return {"order_id": order_id, "side": side} | shown
+
     def subscribe_account(self, account: int, engine: MatchingEngine) -> tuple[Subscriber, str]:
         """Register for one account's executions; return the greeting to send first."""
         subscriber = Subscriber(self._subscriber_queue)
@@ -102,6 +127,7 @@ class MarketDataHub:
     def unsubscribe(self, subscriber: Subscriber) -> None:
         self._subscribers.discard(subscriber)
         self._incremental.discard(subscriber)
+        self._orders.discard(subscriber)
         for account, group in list(self._accounts.items()):
             group.discard(subscriber)
             if not group:
@@ -112,7 +138,9 @@ class MarketDataHub:
         if self._accounts:
             events = list(events)
             self._publish_accounts(events)
-        if not (self._subscribers or self._incremental):
+        if not self._orders:
+            engine.book.dirty = None
+        if not (self._subscribers or self._incremental or self._orders):
             return
         spec = self.spec
         for e in events:
@@ -130,12 +158,16 @@ class MarketDataHub:
                 self._broadcast(msgspec.json.encode(trade).decode())
                 if self._incremental:
                     self._broadcast_incremental(trade)
+                if self._orders:
+                    self._broadcast_l3(trade)
         depth = engine.book.depth(self._depth_levels)
         if depth != self._last_depth:
             self._last_depth = depth
             self._broadcast(self._depth_message(engine.last_seq, depth))
         if self._incremental:
             self._publish_changes(depth, engine.last_seq)
+        if self._orders:
+            self._publish_orders(engine)
 
     def _publish_changes(self, depth: Depth, seq: int) -> None:
         now = _levels(depth.bids), _levels(depth.asks)
@@ -149,6 +181,36 @@ class MarketDataHub:
             bids, asks = changed
             update = {"type": "l2_update", "symbol": self.spec.symbol}
             self._broadcast_incremental(update | {"seq": seq, "bids": bids, "asks": asks})
+
+    def _publish_orders(self, engine: MatchingEngine) -> None:
+        """Deletes and in-place changes, then orders that (re)joined a queue, in queue order."""
+        book = engine.book
+        dirty, book.dirty = book.dirty, {}
+        if not dirty:
+            return
+        changes: list[dict[str, object]] = []
+        joined = []
+        for order_id, what in dirty.items():
+            if what == REMOVED:
+                changes.append({"action": "delete", "order_id": order_id})
+            elif what == CHANGED:
+                o = book.orders[order_id]
+                body = self._order(order_id, o.side, o.price, o.remaining)
+                changes.append({"action": "change"} | body)
+            else:
+                joined.append(book.orders[order_id])
+        changes += [
+            {"action": "add"} | self._order(o.order_id, o.side, o.price, o.remaining)
+            for o in sorted(joined, key=lambda o: o.arrival)
+        ]
+        update = {"type": "l3_update", "symbol": self.spec.symbol, "seq": engine.last_seq}
+        self._broadcast_l3(update | {"changes": changes})
+
+    def _broadcast_l3(self, body: dict[str, object]) -> None:
+        self._l3_seq += 1
+        message = msgspec.json.encode(body | {"feed_seq": self._l3_seq}).decode()
+        for subscriber in list(self._orders):
+            self._send(subscriber, message)
 
     def _broadcast_incremental(self, body: dict[str, object]) -> None:
         self._feed_seq += 1

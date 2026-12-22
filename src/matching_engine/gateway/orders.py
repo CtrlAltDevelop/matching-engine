@@ -1,0 +1,246 @@
+"""Order entry: place, cancel and amend, one at a time, in batches or by client order id.
+
+A batch is a convenience, not a transaction: each item is its own command with
+its own ``seq`` and outcome. They are queued together, so nothing from another
+caller lands between them. Validation is all or nothing: one malformed item
+and none are sequenced.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated
+
+import msgspec
+from fastapi import APIRouter, HTTPException, Path, Query, Request, status
+
+from matching_engine.domain import (
+    MAX_CLIENT_ORDER_ID,
+    MAX_INT64,
+    CancelOrder,
+    NewOrder,
+    ReplaceOrder,
+    SequencedCommand,
+)
+from matching_engine.events import (
+    Event,
+    OrderCancelled,
+    OrderRejected,
+    OrderReplaced,
+    RejectReason,
+)
+from matching_engine.gateway.deps import Symbol, market_or_404
+from matching_engine.gateway.schemas import (
+    BatchOrderRequest,
+    BatchOrderResponse,
+    BatchReplaceRequest,
+    BatchReplaceResponse,
+    CancelResponse,
+    OrderRequest,
+    OrderResponse,
+    ReplaceRequest,
+    ReplaceResponse,
+    order_outcome,
+    render_event,
+)
+from matching_engine.gateway.worker import Build, MarketUnavailableError, MarketWorker
+
+router = APIRouter()
+
+OrderId = Annotated[int, Path(ge=1, le=MAX_INT64)]
+Account = Annotated[int, Query(ge=1, le=MAX_INT64)]
+ClientOrderId = Annotated[str, Path(pattern=rf"^[A-Za-z0-9._:-]{{1,{MAX_CLIENT_ORDER_ID}}}$")]
+
+
+@router.post("/markets/{symbol}/orders")
+async def place_order(request: Request, symbol: Symbol, body: OrderRequest) -> OrderResponse:
+    worker = market_or_404(request, symbol)
+    template = _new_command(worker, body)
+    [(sc, events)] = await _submit(worker, [_numbered(template)])
+    return _placed(worker, template, sc, events)
+
+
+@router.post("/markets/{symbol}/batch/orders")
+async def place_orders(
+    request: Request, symbol: Symbol, body: BatchOrderRequest
+) -> BatchOrderResponse:
+    worker = market_or_404(request, symbol)
+    templates = [_new_command(worker, item) for item in body.orders]
+    done = await _submit(worker, [_numbered(t) for t in templates])
+    return BatchOrderResponse(
+        results=[
+            _placed(worker, template, sc, events)
+            for template, (sc, events) in zip(templates, done, strict=True)
+        ]
+    )
+
+
+@router.patch("/markets/{symbol}/batch/orders")
+async def replace_orders(
+    request: Request, symbol: Symbol, body: BatchReplaceRequest
+) -> BatchReplaceResponse:
+    worker = market_or_404(request, symbol)
+    commands = [_replace_command(worker, item, item.order_id, item.account) for item in body.orders]
+    done = await _submit(worker, [_fixed(c) for c in commands])
+    return BatchReplaceResponse(
+        results=[
+            _replaced(worker, command.order_id, sc, events)
+            for command, (sc, events) in zip(commands, done, strict=True)
+        ]
+    )
+
+
+@router.delete("/markets/{symbol}/orders/{order_id}")
+async def cancel_order(
+    request: Request, symbol: Symbol, order_id: OrderId, account: Account
+) -> CancelResponse:
+    return await _cancel(market_or_404(request, symbol), order_id, account)
+
+
+@router.patch("/markets/{symbol}/orders/{order_id}")
+async def replace_order(
+    request: Request, symbol: Symbol, order_id: OrderId, account: Account, body: ReplaceRequest
+) -> ReplaceResponse:
+    return await _replace(market_or_404(request, symbol), order_id, account, body)
+
+
+@router.delete("/markets/{symbol}/client-orders/{client_order_id}")
+async def cancel_by_client_id(
+    request: Request, symbol: Symbol, client_order_id: ClientOrderId, account: Account
+) -> CancelResponse:
+    worker = market_or_404(request, symbol)
+    return await _cancel(worker, _order_id(worker, account, client_order_id), account)
+
+
+@router.patch("/markets/{symbol}/client-orders/{client_order_id}")
+async def replace_by_client_id(
+    request: Request,
+    symbol: Symbol,
+    client_order_id: ClientOrderId,
+    account: Account,
+    body: ReplaceRequest,
+) -> ReplaceResponse:
+    worker = market_or_404(request, symbol)
+    return await _replace(worker, _order_id(worker, account, client_order_id), account, body)
+
+
+def _order_id(worker: MarketWorker, account: int, client_order_id: str) -> int:
+    known = worker.engine.client_orders.get((account, client_order_id))
+    if known is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, f"no client order id {client_order_id} for this account"
+        )
+    return known.order.order_id
+
+
+async def _submit(
+    worker: MarketWorker, builds: list[Build]
+) -> list[tuple[SequencedCommand, list[Event]]]:
+    try:
+        return await worker.submit_many(builds)
+    except MarketUnavailableError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
+
+
+def _numbered(template: NewOrder) -> Build:
+    # The order id is the sequence number, assigned inside the worker.
+    return lambda seq: msgspec.structs.replace(template, order_id=seq)
+
+
+def _fixed(command: ReplaceOrder) -> Build:
+    return lambda _seq: command
+
+
+def _new_command(worker: MarketWorker, body: OrderRequest) -> NewOrder:
+    """Validate one new order; 422 before anything is sequenced."""
+    try:
+        template = body.to_command(worker.spec, order_id=0)
+        # A retry must get its first answer, even if the price has since moved away.
+        known = worker.engine.client_orders.get((template.account, template.client_order_id))
+        if known is None or not _is_retry(known.order, template):
+            reference = template.stop_price or worker.engine.last_trade_price
+            worker.limits.check(template.qty, template.price, reference)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    return template
+
+
+def _replace_command(
+    worker: MarketWorker, body: ReplaceRequest, order_id: int, account: int
+) -> ReplaceOrder:
+    try:
+        command = body.to_command(worker.spec, order_id, account)
+        # An amend that keeps its price (to shrink it, say) is not a new price to check.
+        resting = worker.engine.book.orders.get(order_id)
+        price = 0 if resting is not None and resting.price == command.price else command.price
+        worker.limits.check(command.qty, price, worker.engine.last_trade_price)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    return command
+
+
+def _placed(
+    worker: MarketWorker, template: NewOrder, sc: SequencedCommand, events: list[Event]
+) -> OrderResponse:
+    order = msgspec.structs.replace(template, order_id=sc.seq)
+    seq, duplicate = sc.seq, False
+    if order.client_order_id and _repeats_a_client_id(events):
+        original = worker.engine.client_orders.get((order.account, order.client_order_id))
+        if original is not None and _is_retry(original.order, order):
+            order, events, duplicate = original.order, original.events, True
+            seq = events[0].seq
+    outcome, filled = order_outcome(order, events)
+    return OrderResponse(
+        order_id=order.order_id,
+        seq=seq,
+        duplicate=duplicate,
+        status=outcome,
+        filled_quantity=worker.spec.qty(filled),
+        events=[render_event(worker.spec, e) for e in events],
+    )
+
+
+async def _cancel(worker: MarketWorker, order_id: int, account: int) -> CancelResponse:
+    [(sc, events)] = await _submit(worker, [lambda _seq: CancelOrder(order_id, account)])
+    cancelled = any(isinstance(e, OrderCancelled) for e in events)
+    return CancelResponse(
+        order_id=order_id,
+        seq=sc.seq,
+        status="cancelled" if cancelled else "rejected",
+        events=[render_event(worker.spec, e) for e in events],
+    )
+
+
+async def _replace(
+    worker: MarketWorker, order_id: int, account: int, body: ReplaceRequest
+) -> ReplaceResponse:
+    command = _replace_command(worker, body, order_id, account)
+    [(sc, events)] = await _submit(worker, [_fixed(command)])
+    return _replaced(worker, order_id, sc, events)
+
+
+def _replaced(
+    worker: MarketWorker, order_id: int, sc: SequencedCommand, events: list[Event]
+) -> ReplaceResponse:
+    replaced = any(isinstance(e, OrderReplaced) for e in events)
+    return ReplaceResponse(
+        order_id=order_id,
+        seq=sc.seq,
+        status="replaced" if replaced else "rejected",
+        events=[render_event(worker.spec, e) for e in events],
+    )
+
+
+def _is_retry(first: NewOrder, again: NewOrder) -> bool:
+    """Whether ``again`` asks for what ``first`` did, order id aside.
+
+    Accounts are not authenticated and ids can be guessable, so knowing an id
+    alone must not return another caller's order.
+    """
+    return first == msgspec.structs.replace(again, order_id=first.order_id)
+
+
+def _repeats_a_client_id(events: list[Event]) -> bool:
+    first = events[0]
+    return (
+        isinstance(first, OrderRejected) and first.reason is RejectReason.DUPLICATE_CLIENT_ORDER_ID
+    )

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import itertools
+import os
 from pathlib import Path
 
 import pytest
 
 from matching_engine.domain import Command
 from matching_engine.engine import MatchingEngine
-from matching_engine.journal import Journal
+from matching_engine.journal import Journal, read_history
 from matching_engine.sequencer import Sequencer
 from matching_engine.snapshot import encode_snapshot
 from matching_engine.wal import WalCorruptionError
@@ -212,3 +213,43 @@ def test_a_missing_segment_is_reported_not_skipped(tmp_path: Path) -> None:
 
     with pytest.raises(WalCorruptionError, match="missing"):
         Journal(tmp_path, fsync=False).recover()
+
+
+def test_pruning_does_not_count_a_corrupt_snapshot(tmp_path: Path) -> None:
+    live = Market(tmp_path)
+    live.run(FLOW[:500])
+    live.checkpoint()
+    live.run(FLOW[500:1_000])
+    live.checkpoint()
+    live.close()
+    bad = tmp_path / "snapshots" / f"{1_000:020d}.snap"
+    data = bytearray(bad.read_bytes())
+    data[-10] ^= 0xFF
+    bad.write_bytes(bytes(data))
+
+    restarted = Market(tmp_path)
+    restarted.run(FLOW[1_000:1_500])
+    restarted.checkpoint()
+    restarted.close()
+
+    good = [int(p.stem) for p in sorted((tmp_path / "snapshots").glob("*.snap")) if p != bad]
+    assert good == [500, 1_500]
+
+
+def test_recent_log_can_be_kept_for_rebuilding_history(tmp_path: Path) -> None:
+    live = Market(tmp_path)
+    live.journal.history_seconds = 3_600
+    for start in range(0, 2_000, 500):
+        live.run(FLOW[start : start + 500])
+        live.checkpoint()
+    first_snapshot = sorted((tmp_path / "snapshots").glob("*.snap"))[0]
+    os.utime(first_snapshot, (0, 0))  # pretend it has aged past the window
+    live.run(FLOW[:1])
+    live.checkpoint()
+    live.close()
+
+    replayed = [events for _, events in read_history(tmp_path, events=True)]
+
+    assert [int(p.stem) for p in segment_files(tmp_path)][:2] == [501, 1_001]
+    assert len(replayed) == 1_501
+    assert None not in replayed

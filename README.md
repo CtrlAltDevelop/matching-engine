@@ -1,20 +1,25 @@
 # Matching Engine
 
-[![CI](https://github.com/CtrlAltDevelop/matching-engine/actions/workflows/ci.yml/badge.svg "Lint, type-check, tests and security scan on main")](https://github.com/CtrlAltDevelop/matching-engine/actions/workflows/ci.yml)
+<p align="center">
+  <a href="https://ctrlaltdev.me/matching-engine/">
+    <img src="https://img.shields.io/badge/WEBSITE-Take_the_tour-0175C2?style=for-the-badge&logo=python&logoColor=white&labelColor=0F172A" alt="Website: take the tour" height="44">
+  </a>
+</p>
+
+[![CI](https://github.com/CtrlAltDevelop/matching-engine/actions/workflows/ci.yml/badge.svg?branch=main "Tests on main")](https://github.com/CtrlAltDevelop/matching-engine/actions/workflows/ci.yml?query=branch%3Amain)
 [![PyPI](https://img.shields.io/pypi/v/matching-engine "Latest version on PyPI")](https://pypi.org/project/matching-engine/)
+[![downloads](https://img.shields.io/pypi/dm/matching-engine)](https://pypistats.org/packages/matching-engine)
 [![Release](https://img.shields.io/github/v/release/CtrlAltDevelop/matching-engine "Latest GitHub release")](https://github.com/CtrlAltDevelop/matching-engine/releases)
 [![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue "Supported Python versions")](pyproject.toml)
 [![Typed: mypy strict](https://img.shields.io/badge/typed-mypy%20--strict-2a6db2 "Checked with mypy --strict")](pyproject.toml)
 ![FastAPI](https://img.shields.io/badge/fastapi-%E2%89%A50.168-009688)
 ![Docker](https://img.shields.io/badge/docker-compose-2496ED)
-[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg "BSD-3-Clause licensed")](LICENSE)
-[![last commit](https://img.shields.io/github/last-commit/CtrlAltDevelop/matching-engine)](https://github.com/CtrlAltDevelop/matching-engine/commits/main)
+[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg "BSD-3-Clause licensed")](https://github.com/CtrlAltDevelop/matching-engine/blob/main/LICENSE)
+[![last commit](https://img.shields.io/github/last-commit/CtrlAltDevelop/matching-engine/main)](https://github.com/CtrlAltDevelop/matching-engine/commits/main)
 
 A price-time priority order book that matches deterministically, survives a
 crash with every acknowledged order intact, and publishes measured numbers
 rather than claimed ones.
-
-**[Landing page →](https://ctrlaltdevelop.github.io/matching-engine/)**
 
 - **Deterministic:** no clock or randomness inside the engine. The same log
   always rebuilds the same book, down to queue position, checked by a state
@@ -117,9 +122,12 @@ is what makes it O(1).
 | Stop / stop-limit | `stop_price` parks the order off-book until the last trade price reaches it (buy: at or above, sell: at or below); cancellable while parked ([ADR 5](docs/adr/0005-stop-orders-and-amend.md)) |
 | Amend | `PATCH` a resting order's price and remaining size; shrinking at the same price keeps queue position, anything else re-queues |
 | Cancel | Owner only; cancelling a filled or unknown order is rejected |
+| Iceberg | `display_quantity` shows that much at a time; a refilled slice joins the back of its level. Depth and trades never show the reserve. At most 1,000 slices |
+| Good till date | `expire_at` (nanoseconds since the epoch); GTC orders and parked stops. Expiry is driven by command timestamps, so replay expires the same orders at the same point |
+| Trailing stop | `trail_offset` keeps the stop that far behind the best last trade price; it starts at the first trade if there has been none |
 
 Every command produces an ordered list of events — `order_accepted`, `trade`,
-`order_cancelled` (reason `user`, `unfilled` or `self_trade`),
+`order_cancelled` (reason `user`, `unfilled`, `self_trade` or `expired`),
 `order_replaced`, `order_triggered`,
 `order_rejected` (with a reason), `mode_changed` — each carrying the command's
 `seq` and `ts`.
@@ -143,6 +151,17 @@ curl -s localhost:8000/markets/BTC-USDT/book         # L3
 curl -s -X DELETE 'localhost:8000/markets/BTC-USDT/orders/1?account=2'
 # live feed: ws://localhost:8000/markets/BTC-USDT/ws
 ```
+
+**Batches.** `POST /markets/{symbol}/batch/orders` takes `{"orders": [...]}` with
+up to 100 order bodies; `PATCH` on the same path takes amends, each with
+`order_id`, `account`, `price` and `quantity`. A batch is not a transaction:
+every item is its own command and gets its own result, in order. They are queued
+together, and one malformed item (422) or a queue without room for all of them
+(503) sequences none.
+
+**By client order id.** `DELETE` and `PATCH`
+`/markets/{symbol}/client-orders/{client_order_id}?account=` cancel and amend
+without knowing the order id.
 
 Or with Docker: `docker compose up --build`. State lives in the
 `engine-data` volume.
@@ -184,6 +203,7 @@ a full history, export before segments are pruned.
 | `ME_SUBSCRIBER_QUEUE` | `1000` | Messages buffered per subscriber before it is dropped |
 | `ME_PRICE_BAND_PCT` | off | Refuse (422) a limit price further than this percentage from the last trade (a stop-limit: from its stop price). Nothing is checked before the first trade, and market orders have no price to check |
 | `ME_MAX_ORDER_QTY` | off | `SYMBOL:QTY`, comma-separated: refuse (422) a larger order or amend |
+| `ME_REBUILD_HISTORY` | `0` | `1` refills trades and candles from the WAL at startup (see [Trades and candles](#trades-candles-and-ticker)) |
 | `ME_ADMIN_TOKEN` | unset | Mounts the [admin route](#halt-and-cancel-only) behind this secret (16+ printable ASCII, no spaces) |
 | `ME_ACCOUNT_API` | `0` | `1` mounts the [account routes](#account-routes), which have **no authentication** |
 
@@ -197,15 +217,23 @@ either: it is rejected with `duplicate_client_order_id`. Each market remembers i
 newest 100,000 ids, in the WAL and snapshots, so retries survive a restart; an
 evicted id is treated as new.
 
-## Trades and candles
+## Trades, candles and ticker
 
 `GET /markets/{symbol}/trades?limit=` returns the newest trades and
 `GET /markets/{symbol}/candles?interval=&limit=` returns OHLCV candles (`1m`,
 `5m`, `15m`, `1h`, `4h`, `1d`, aligned to UTC; intervals without trades are left
-out). Both are public and carry no accounts. **The history is in memory only and
-starts empty after a restart.** Each market keeps 10,000 trades and 10,080
-one-minute candles, so the oldest longer candle can be partial. The WAL is the
-durable record; see `export`.
+out). `GET /markets/{symbol}/ticker` gives the last price, best bid and ask, and
+the last 24 hours' open, high, low, change, volume and trade count, to the
+minute. All are public and carry no accounts.
+
+The history is in memory and by default starts empty after a restart. Each market
+keeps 10,000 trades and 10,080 one-minute candles, so the oldest longer candle
+can be partial. With `ME_REBUILD_HISTORY=1` it is refilled at startup by
+replaying the log, and about a week of log is then kept (plus a few extra
+snapshots) instead of being pruned at each checkpoint. It only reaches as far
+back as the log on disk, so it fills up from the time you turn it on, and
+startup takes as long as replaying that log. The WAL is the durable record; see
+`export`.
 
 ## Incremental L2 feed
 
@@ -217,7 +245,17 @@ same stream. Every message after the snapshot has a `feed_seq` exactly one above
 the previous one (`seq` is the engine's and has gaps): on a gap, reconnect for a
 new snapshot. `feed_seq` restarts with the gateway.
 
-## Halt and cancel-only
+## Per-order (L3) feed
+
+`WS /markets/{symbol}/ws?feed=orders` sends one `l3_snapshot` with every resting
+order (`order_id`, `side`, `price`, visible `qty`; best first, oldest first),
+then `l3_update` messages whose `changes` are `delete`, `change` (same queue
+position) or `add` (to the back of the level at `price`; drop the id first if you
+already have it). Apply them in the order given. `trade` messages and `feed_seq`
+work as on the incremental feed. No accounts are sent. The snapshot is the whole
+book, so it grows with it.
+
+## Halt, cancel-only and call auction
 
 Off unless `ME_ADMIN_TOKEN` is set.
 
@@ -232,6 +270,13 @@ cancels too (`market_halted`); `open` resumes. Rejections are ordinary 200
 responses with `"status": "rejected"`. The change is sequenced and logged, so
 commands queued ahead of it still run, and **the mode survives a restart**: a
 halted market stays halted until a token is configured and it is reopened.
+
+`auction` collects GTC limit orders without matching them, so the book may cross
+(market, IOC, FOK and post-only orders are rejected, stops wait). Setting `open`
+again uncrosses it at the single price that trades the most (then the smallest
+imbalance, then nearest the last trade, then lowest), and fired stops follow.
+Self-trade prevention is applied as each order arrives. In auction trades the
+order with the higher id is reported as the taker.
 `GET /markets` and `me_market_mode` show the current mode. A market whose queue
 is full answers 503, to the admin route as well: retry.
 
@@ -257,7 +302,10 @@ account they may use.
 
 - `WS /markets/{symbol}/accounts/{account}/ws`: a `subscribed` greeting, then
   that account's `fill` and `order_triggered` messages. Live only; nothing is
-  replayed after a reconnect.
+  replayed after a reconnect. With `?cancel_on_disconnect=true`, the account's
+  orders on that market are cancelled when its last such socket closes, for any
+  reason, a graceful gateway shutdown included. A crash cancels nothing, and a
+  halted market refuses the cancel.
 - `GET /markets/{symbol}/orders?account=`: open orders, parked stops included.
 - `DELETE /markets/{symbol}/orders?account=`: cancel all of them, atomically:
   one command, one WAL record, one `seq`. Atomic per market, not across markets.
@@ -354,13 +402,10 @@ uv tool run py-spy record -o flame.svg -- python bench/bench_engine.py --orders 
   become the acceptance tests: same WAL in, same events and hash out.
 - **A process per market**, fed over a ring buffer or shared-memory queue, so
   markets stop sharing one GIL (or run on a free-threaded interpreter).
-- **Stop and stop-limit orders**, and amend (price/quantity) with defined
-  priority rules.
 - **Ledger integration:** place a hold before sequencing and settle on
   `trade` events, so an account cannot trade funds it does not have.
 - **Replication:** acknowledge once a follower has the WAL record, to take
   the fsync out of the latency path without losing durability.
-- **Incremental L3 feed**, per order, alongside the incremental L2 one.
 
 ## Known limitations
 
@@ -395,4 +440,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Changes a
 
 ## License
 
-[BSD-3-Clause](LICENSE) © 2026 Mohammad Zarif
+[BSD-3-Clause](https://github.com/CtrlAltDevelop/matching-engine/blob/main/LICENSE) © 2026 Mohammad Zarif

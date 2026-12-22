@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
 import msgspec
 
+from matching_engine.domain import OPTIONAL_FIELDS
 from matching_engine.journal import Journal, read_history
 from matching_engine.snapshot import SnapshotError
 from matching_engine.wal import WalCorruptionError
@@ -32,6 +34,9 @@ def serve(host: str, port: int, *, access_log: bool) -> None:
 
 def verify(market_dir: Path) -> int:
     """Recover a market read-only and print what was found. Exit 1 on corruption."""
+    if not (market_dir / "wal").is_dir():
+        print(json.dumps({"ok": False, "error": f"{market_dir}: not a market directory"}, indent=2))
+        return 1
     try:
         engine, report = Journal(market_dir, fsync=False).recover(repair=False)
     except (WalCorruptionError, SnapshotError) as exc:
@@ -59,6 +64,11 @@ def export(market_dir: Path, *, events: bool, from_seq: int) -> int:
             if caused is not None:
                 line["events"] = [_tagged(e) for e in caused]
             print(msgspec.json.encode(line).decode())
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader has what it wanted (`| head`). Point stdout elsewhere so the
+        # interpreter's final flush does not fail on the closed pipe.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     except (OSError, WalCorruptionError, SnapshotError) as exc:
         print(f"export failed: {exc}", file=sys.stderr)
         return 1
@@ -66,8 +76,16 @@ def export(market_dir: Path, *, events: bool, from_seq: int) -> int:
 
 
 def _tagged(struct: msgspec.Struct) -> dict[str, object]:
-    """Every field, defaults included (``to_builtins`` would omit some)."""
-    return {"type": struct.__struct_config__.tag} | msgspec.structs.asdict(struct)
+    """Every field, defaults included (``to_builtins`` would omit some).
+
+    The order-type fields added in 0.4 appear only when used, so lines for
+    other orders keep their shape.
+    """
+    fields = msgspec.structs.asdict(struct)
+    for name in OPTIONAL_FIELDS:
+        if not fields.get(name, 1):
+            del fields[name]
+    return {"type": struct.__struct_config__.tag} | fields
 
 
 def main(argv: list[str] | None = None) -> int:

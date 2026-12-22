@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "matching-engine"
-version = "0.3.0"
+version = "0.4.0"
 description = "A deterministic price-time priority matching engine with a checksummed write-ahead log, snapshots and a FastAPI gateway."
 readme = "README.md"
 license = "BSD-3-Clause"

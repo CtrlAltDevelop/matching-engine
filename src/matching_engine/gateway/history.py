@@ -27,6 +27,7 @@ CLOSED_ORDERS_KEPT = 10_000  # per market
 TRADES_KEPT = 10_000
 MINUTES_KEPT = 7 * 24 * 60  # one-minute candles with trades: at least a week
 MINUTE_NS = 60 * 10**9
+DAY_MINUTES = 24 * 60
 
 # These refuse a cancel or amend of some order; they say nothing about the order itself.
 _NOT_AN_OUTCOME = frozenset({RejectReason.UNKNOWN_ORDER, RejectReason.NOT_ORDER_OWNER})
@@ -114,17 +115,30 @@ class TradeHistory:
             else:
                 self._minutes.append(candle)
 
+    def day(self, now_ns: int) -> Candle | None:
+        """The last 24 hours, this minute included, as one candle; ``None`` if no trade."""
+        since = now_ns - now_ns % MINUTE_NS - (DAY_MINUTES - 1) * MINUTE_NS
+        total: Candle | None = None
+        for minute in reversed(self._minutes):
+            if minute.start < since:
+                break
+            total = minute if total is None else minute.add(total)
+        return total
+
     def recent(self, limit: int) -> list[Trade]:
         """Up to ``limit`` newest trades, oldest first."""
         return list(itertools.islice(reversed(self._trades), limit))[::-1]
 
     def candles(self, width_ns: int, limit: int) -> list[Candle]:
         """Up to ``limit`` newest candles of ``width_ns`` (a multiple of a minute)."""
-        out: list[Candle] = []
-        for minute in self._minutes:
+        out: list[Candle] = []  # newest first: stop as soon as ``limit`` are complete
+        for minute in reversed(self._minutes):
             start = minute.start - minute.start % width_ns
+            earlier = msgspec.structs.replace(minute, start=start)
             if out and out[-1].start == start:
-                out[-1] = out[-1].add(minute)
+                out[-1] = earlier.add(out[-1])
+            elif len(out) == limit:
+                break
             else:
-                out.append(msgspec.structs.replace(minute, start=start))
-        return out[-limit:]
+                out.append(earlier)
+        return out[::-1]

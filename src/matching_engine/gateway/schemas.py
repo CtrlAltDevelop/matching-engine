@@ -18,6 +18,7 @@ from matching_engine.book import Depth
 from matching_engine.domain import (
     MAX_CLIENT_ORDER_ID,
     MAX_INT64,
+    OPTIONAL_FIELDS,
     MarketMode,
     NewOrder,
     OrderType,
@@ -29,8 +30,8 @@ from matching_engine.domain import (
 from matching_engine.events import Event, OrderCancelled, OrderRejected, OrderTriggered, Trade
 from matching_engine.market import MarketSpec
 
-_PRICE_FIELDS = frozenset({"price", "stop_price"})
-_QTY_FIELDS = frozenset({"qty", "remaining", "maker_remaining", "taker_remaining"})
+_PRICE_FIELDS = frozenset({"price", "stop_price", "trail"})
+_QTY_FIELDS = frozenset({"qty", "display_qty", "remaining", "maker_remaining", "taker_remaining"})
 
 OrderStatus = Literal["resting", "pending", "partially_filled", "filled", "cancelled", "rejected"]
 
@@ -50,6 +51,19 @@ class OrderRequest(BaseModel):
     self_trade_prevention: SelfTradePrevention = SelfTradePrevention.CANCEL_TAKER
     stop_price: Decimal | None = Field(
         default=None, description="Makes this a stop order, triggered by the last trade price"
+    )
+    display_quantity: Decimal | None = Field(
+        default=None, description="Makes this an iceberg: only this much shows at a time"
+    )
+    expire_at: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_INT64,
+        description="Good till date: nanoseconds since the epoch",
+    )
+    trail_offset: Decimal | None = Field(
+        default=None,
+        description="Makes this a trailing stop this far behind the last trade price",
     )
 
     client_order_id: str | None = Field(
@@ -82,6 +96,9 @@ class OrderRequest(BaseModel):
             self.self_trade_prevention,
             0 if self.stop_price is None else spec.to_ticks(self.stop_price),
             self.client_order_id or "",
+            0 if self.display_quantity is None else spec.to_lots(self.display_quantity),
+            self.expire_at or 0,
+            0 if self.trail_offset is None else spec.to_ticks(self.trail_offset),
         )
 
 
@@ -98,6 +115,26 @@ class ReplaceRequest(BaseModel):
         )
 
 
+MAX_BATCH = 100
+
+
+class BatchOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    orders: list[OrderRequest] = Field(min_length=1, max_length=MAX_BATCH)
+
+
+class BatchReplaceItem(ReplaceRequest):
+    order_id: int = Field(ge=1, le=MAX_INT64)
+    account: int = Field(ge=1, le=MAX_INT64)
+
+
+class BatchReplaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    orders: list[BatchReplaceItem] = Field(min_length=1, max_length=MAX_BATCH)
+
+
 class ReplaceResponse(BaseModel):
     order_id: int
     seq: int
@@ -112,6 +149,14 @@ class OrderResponse(BaseModel):
     filled_quantity: str
     events: list[dict[str, Any]]
     duplicate: bool = False  # this answers an earlier order with the same client_order_id
+
+
+class BatchOrderResponse(BaseModel):
+    results: list[OrderResponse]  # in request order
+
+
+class BatchReplaceResponse(BaseModel):
+    results: list[ReplaceResponse]  # in request order
 
 
 class CancelResponse(BaseModel):
@@ -193,6 +238,22 @@ class MarketInfo(BaseModel):
     mode: MarketMode
 
 
+class TickerResponse(BaseModel):
+    """The last 24 hours, to the minute, since this gateway has history for them."""
+
+    symbol: str
+    last_price: str | None  # the engine's last trade, however old
+    best_bid: str | None
+    best_ask: str | None
+    open: str | None = None  # this and the rest: None if nothing traded in the window
+    high: str | None = None
+    low: str | None = None
+    price_change: str | None = None
+    price_change_percent: str | None = None
+    volume: str
+    trades: int
+
+
 class DepthResponse(BaseModel):
     symbol: str
     seq: int
@@ -217,8 +278,8 @@ def render_event(spec: MarketSpec, event: Event) -> dict[str, Any]:
     """An event as a JSON-ready dict, integers converted back to decimal strings."""
     out: dict[str, Any] = {"type": type(event).__struct_config__.tag}
     for name, value in msgspec.structs.asdict(event).items():
-        if name == "stop_price" and not value:
-            continue  # not a stop order: keep the event shape unchanged
+        if not value and (name == "stop_price" or name in OPTIONAL_FIELDS):
+            continue  # not that kind of order: keep the event shape unchanged
         if name in _PRICE_FIELDS:
             out[name] = spec.price(value) if value else None  # 0 is a market order: no price
         elif name in _QTY_FIELDS:
@@ -239,7 +300,7 @@ def order_outcome(order: NewOrder, events: list[Event]) -> tuple[OrderStatus, in
     """Summarize what happened to a new order: its status and filled lots."""
     filled = 0
     status: OrderStatus | None = None
-    if order.stop_price and not any(isinstance(e, OrderTriggered) for e in events):
+    if (order.stop_price or order.trail) and not any(isinstance(e, OrderTriggered) for e in events):
         return ("rejected", 0) if isinstance(events[0], OrderRejected) else ("pending", 0)
     for e in events:
         # a stop fired by this command can be rejected too: that is not this order's outcome

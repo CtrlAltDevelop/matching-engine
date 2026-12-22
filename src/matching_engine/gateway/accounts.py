@@ -11,7 +11,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, WebSocket, status
 
-from matching_engine.book import BookEntry, RestingOrder
+from matching_engine.book import RestingOrder
 from matching_engine.domain import MAX_INT64, CancelAll, NewOrder
 from matching_engine.events import OrderCancelled
 from matching_engine.gateway.deps import Symbol, market_or_404, socket_market, stream
@@ -34,9 +34,8 @@ async def open_orders(request: Request, symbol: Symbol, account: Account) -> Ope
     """Resting orders in book priority order, then parked stops in arrival order."""
     worker = market_or_404(request, symbol)
     spec, engine = worker.spec, worker.engine
-    # shortcut: scans every resting order; add a per-account index if books get deep
-    orders = [_resting(spec, e) for e in engine.book.entries() if e.account == account]
-    orders += [_parked(spec, o) for o in engine.stops.values() if o.account == account]
+    orders = [_resting(spec, o) for o in engine.book.orders_of(account)]
+    orders += [_parked(spec, o) for o in engine.stops.of(account)]
     return OpenOrdersResponse(symbol=spec.symbol, seq=engine.last_seq, orders=orders)
 
 
@@ -79,14 +78,13 @@ async def order_status(
     raise HTTPException(status.HTTP_404_NOT_FOUND, f"no order {order_id} for this account")
 
 
-def _resting(spec: MarketSpec, order: RestingOrder | BookEntry) -> OrderState:
-    qty = order.qty if isinstance(order, BookEntry) else order.remaining
+def _resting(spec: MarketSpec, order: RestingOrder) -> OrderState:
     return OrderState(
         order_id=order.order_id,
         status="resting",
         side=order.side,
         price=spec.price(order.price),
-        quantity=spec.qty(qty),
+        quantity=spec.qty(order.remaining + order.hidden),
     )
 
 
@@ -96,22 +94,33 @@ def _parked(spec: MarketSpec, order: NewOrder) -> OrderState:
         status="pending",
         side=order.side,
         price=spec.price(order.price) if order.price else None,
-        stop_price=spec.price(order.stop_price),
+        stop_price=spec.price(order.stop_price) if order.stop_price else None,
         quantity=spec.qty(order.qty),
     )
 
 
 @router.websocket("/markets/{symbol}/accounts/{account}/ws")
 async def account_feed(
-    ws: WebSocket, symbol: str, account: Annotated[int, Path(ge=1, le=MAX_INT64)]
+    ws: WebSocket,
+    symbol: str,
+    account: Annotated[int, Path(ge=1, le=MAX_INT64)],
+    cancel_on_disconnect: bool = False,
 ) -> None:
-    """One account's fills and triggered stops, live only: nothing is replayed."""
+    """One account's fills and triggered stops, live only: nothing is replayed.
+
+    With ``cancel_on_disconnect`` the account's orders on this market are
+    cancelled when its last such socket closes, for whatever reason.
+    """
     worker = await socket_market(ws, symbol)
     if worker is None:
         return
     await ws.accept()
     subscriber, hello = worker.hub.subscribe_account(account, worker.engine)
+    if cancel_on_disconnect:
+        worker.guard(account)
     try:
         await stream(ws, subscriber, hello)
     finally:
         worker.hub.unsubscribe(subscriber)
+        if cancel_on_disconnect:
+            worker.release(account)

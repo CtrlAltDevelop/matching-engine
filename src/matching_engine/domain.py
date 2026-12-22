@@ -18,6 +18,10 @@ import msgspec
 # Quantities and prices are packed as signed 64-bit integers in the WAL.
 MAX_INT64 = (1 << 63) - 1
 MAX_CLIENT_ORDER_ID = 36  # bytes; a UUID in text form
+# The most visible slices an iceberg may be cut into: each one that fills is a trade event.
+MAX_ICEBERG_SLICES = 1_000
+# Order and event fields that are left off the wire when 0.
+OPTIONAL_FIELDS = ("display_qty", "expire_at", "trail")
 
 
 class Side(StrEnum):
@@ -49,6 +53,7 @@ class MarketMode(StrEnum):
     OPEN = "open"
     CANCEL_ONLY = "cancel_only"  # no new orders or amends
     HALTED = "halted"  # nothing changes the book, cancels included
+    AUCTION = "auction"  # limit orders collect without matching; reopening uncrosses them
 
 
 class NewOrder(msgspec.Struct, frozen=True, gc=False, tag="new", omit_defaults=True):
@@ -57,6 +62,12 @@ class NewOrder(msgspec.Struct, frozen=True, gc=False, tag="new", omit_defaults=T
     A non-zero ``stop_price`` makes it a stop order: parked off the book until
     the last trade price reaches the stop (at or above for a buy, at or below
     for a sell), then submitted as the limit or market order described here.
+
+    ``trail`` makes it a trailing stop: the stop price follows the last trade
+    price at that many ticks behind its best level, and never moves back.
+    ``display_qty`` makes it an iceberg: only that many lots show at a time.
+    ``expire_at`` (nanoseconds, the clock of ``SequencedCommand.ts``) makes it
+    good till date. All three are 0 when unused.
     """
 
     order_id: int
@@ -70,6 +81,9 @@ class NewOrder(msgspec.Struct, frozen=True, gc=False, tag="new", omit_defaults=T
     stp: SelfTradePrevention = SelfTradePrevention.CANCEL_TAKER
     stop_price: int = 0
     client_order_id: str = ""  # the caller's idempotency key, unique per account
+    display_qty: int = 0
+    expire_at: int = 0
+    trail: int = 0
 
 
 class CancelOrder(msgspec.Struct, frozen=True, gc=False, tag="cancel"):
@@ -107,7 +121,14 @@ class SetMode(msgspec.Struct, frozen=True, gc=False, tag="set_mode"):
     mode: MarketMode
 
 
-type Command = NewOrder | CancelOrder | ReplaceOrder | CancelAll | SetMode
+class ExpireOrders(msgspec.Struct, frozen=True, gc=False, tag="expire"):
+    """Remove every order whose ``expire_at`` is at or before this command's ``ts``.
+
+    Any command does this first; this one does it for a market with no traffic.
+    """
+
+
+type Command = NewOrder | CancelOrder | ReplaceOrder | CancelAll | SetMode | ExpireOrders
 
 
 class SequencedCommand(msgspec.Struct, frozen=True, gc=False):

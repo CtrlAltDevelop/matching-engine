@@ -120,11 +120,14 @@ class TradeHistory:
 
     def candles(self, width_ns: int, limit: int) -> list[Candle]:
         """Up to ``limit`` newest candles of ``width_ns`` (a multiple of a minute)."""
-        out: list[Candle] = []
-        for minute in self._minutes:
+        out: list[Candle] = []  # newest first: stop as soon as ``limit`` are complete
+        for minute in reversed(self._minutes):
             start = minute.start - minute.start % width_ns
+            earlier = msgspec.structs.replace(minute, start=start)
             if out and out[-1].start == start:
-                out[-1] = out[-1].add(minute)
+                out[-1] = earlier.add(out[-1])
+            elif len(out) == limit:
+                break
             else:
-                out.append(msgspec.structs.replace(minute, start=start))
-        return out[-limit:]
+                out.append(earlier)
+        return out[::-1]

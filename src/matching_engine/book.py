@@ -46,7 +46,7 @@ from matching_engine.domain import Side
 class RestingOrder:
     """A live order on the book. Mutable: fills decrement ``remaining`` in place."""
 
-    __slots__ = ("account", "next", "order_id", "prev", "price", "remaining", "side")
+    __slots__ = ("account", "arrival", "next", "order_id", "prev", "price", "remaining", "side")
 
     def __init__(self, order_id: int, account: int, side: Side, price: int, remaining: int) -> None:
         self.order_id = order_id
@@ -54,6 +54,7 @@ class RestingOrder:
         self.side = side
         self.price = price
         self.remaining = remaining
+        self.arrival = 0  # set by the book: orders a level's queue without walking it
         self.prev: RestingOrder | None = None
         self.next: RestingOrder | None = None
 
@@ -171,12 +172,14 @@ class BookEntry(msgspec.Struct, frozen=True, array_like=True):
 class OrderBook:
     """Both sides plus the order-id index. Knows nothing about matching rules."""
 
-    __slots__ = ("asks", "bids", "orders")
+    __slots__ = ("_accounts", "_arrivals", "asks", "bids", "orders")
 
     def __init__(self) -> None:
         self.bids = BookSide(Side.BUY)
         self.asks = BookSide(Side.SELL)
         self.orders: dict[int, RestingOrder] = {}
+        self._accounts: dict[int, dict[int, RestingOrder]] = {}
+        self._arrivals = 0
 
     def side(self, side: Side) -> BookSide:
         return self.bids if side is Side.BUY else self.asks
@@ -185,11 +188,21 @@ class OrderBook:
         return self.asks if side is Side.BUY else self.bids
 
     def add(self, order: RestingOrder) -> None:
+        self._arrivals += 1
+        order.arrival = self._arrivals
         self.orders[order.order_id] = order
+        mine = self._accounts.get(order.account)
+        if mine is None:
+            mine = self._accounts[order.account] = {}
+        mine[order.order_id] = order
         self.side(order.side).add(order)
 
     def remove(self, order: RestingOrder) -> None:
         del self.orders[order.order_id]
+        mine = self._accounts[order.account]
+        del mine[order.order_id]
+        if not mine:
+            del self._accounts[order.account]
         self.side(order.side).remove(order)
 
     def reduce(self, order: RestingOrder, remaining: int) -> None:
@@ -197,6 +210,10 @@ class OrderBook:
         level = self.side(order.side).levels[order.price * self.side(order.side).sign]
         level.qty -= order.remaining - remaining
         order.remaining = remaining
+
+    def orders_of(self, account: int) -> list[RestingOrder]:
+        """One account's resting orders, in the order :meth:`entries` yields them."""
+        return sorted(self._accounts.get(account, {}).values(), key=_priority)
 
     def best_bid(self) -> int | None:
         level = self.bids.best()
@@ -219,6 +236,11 @@ class OrderBook:
 
     def __len__(self) -> int:
         return len(self.orders)
+
+
+def _priority(o: RestingOrder) -> tuple[bool, int, int]:
+    sell = o.side is Side.SELL
+    return sell, o.price if sell else -o.price, o.arrival
 
 
 def _aggregate(side: BookSide, limit: int | None) -> list[DepthLevel]:

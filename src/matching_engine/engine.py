@@ -42,6 +42,7 @@ from matching_engine.events import (
     RejectReason,
     Trade,
 )
+from matching_engine.stops import StopBook
 
 # A market order crosses every level: compare its "limit key" as +infinity.
 _NO_LIMIT = MAX_INT64
@@ -98,10 +99,7 @@ class MatchingEngine:
         self.next_trade_id = 1
         self.last_trade_price = 0
         self.mode = MarketMode.OPEN
-        # Parked stops in arrival order (dict order), keyed by order id. Triggered in that
-        # order. ponytail: every trade scans all stops, O(stops); index by stop price if
-        # parked stops ever number in the thousands.
-        self.stops: dict[int, NewOrder] = {}
+        self.stops = StopBook()  # triggered in arrival order
         self.client_orders: OrderedDict[tuple[int, str], ClientOrder] = OrderedDict()
 
     @classmethod
@@ -115,7 +113,8 @@ class MatchingEngine:
         engine.last_seq = state.last_seq
         engine.next_trade_id = state.next_trade_id
         engine.last_trade_price = state.last_trade_price
-        engine.stops = {o.order_id: o for o in state.stops}
+        for stop in state.stops:
+            engine.stops.add(stop)
         engine.mode = state.mode
         engine.client_orders.update(
             ((c.order.account, c.order.client_order_id), c) for c in state.client_orders
@@ -231,7 +230,7 @@ class MatchingEngine:
             reason = RejectReason.INVALID_TIME_IN_FORCE
         if reason is not None:
             return [OrderRejected(seq, ts, o.order_id, o.account, reason)]
-        self.stops[o.order_id] = o
+        self.stops.add(o)
         return [
             OrderAccepted(
                 seq,
@@ -247,12 +246,6 @@ class MatchingEngine:
             )
         ]
 
-    def _stop_hit(self, o: NewOrder) -> bool:
-        last = self.last_trade_price
-        if not last:
-            return False
-        return last >= o.stop_price if o.side is Side.BUY else last <= o.stop_price
-
     def _trigger_stops(self, events: list[Event], seq: int, ts: int) -> None:
         """Submit every stop the last trade price has reached, until none are left.
 
@@ -261,11 +254,11 @@ class MatchingEngine:
         one stop, so it terminates.
         """
         while True:
-            hit = [o for o in self.stops.values() if self._stop_hit(o)]
+            hit = self.stops.hit(self.last_trade_price)
             if not hit:
                 return
             for o in hit:
-                del self.stops[o.order_id]
+                self.stops.remove(o)
                 events.append(OrderTriggered(seq, ts, o.order_id, o.account))
                 events.extend(
                     self._new_order(
@@ -433,7 +426,7 @@ class MatchingEngine:
         if parked is not None:
             if parked.account != c.account:
                 return [OrderRejected(seq, ts, c.order_id, c.account, RejectReason.NOT_ORDER_OWNER)]
-            del self.stops[c.order_id]
+            self.stops.remove(parked)
             return [
                 OrderCancelled(
                     seq, ts, parked.order_id, parked.account, parked.qty, CancelReason.USER
@@ -453,9 +446,8 @@ class MatchingEngine:
 
     def _cancel_all(self, c: CancelAll, seq: int, ts: int) -> list[Event]:
         # Priority order, not dict order: a restored engine must emit the same event list.
-        # shortcut: scans every resting order; index by account if books get deep.
-        ids = [e.order_id for e in self.book.entries() if e.account == c.account]
-        ids += [o.order_id for o in self.stops.values() if o.account == c.account]
+        ids = [o.order_id for o in self.book.orders_of(c.account)]
+        ids += [o.order_id for o in self.stops.of(c.account)]
         events: list[Event] = []
         for order_id in ids:
             events += self._cancel(CancelOrder(order_id, c.account), seq, ts)

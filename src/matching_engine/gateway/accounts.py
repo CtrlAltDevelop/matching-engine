@@ -11,7 +11,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, WebSocket, status
 
-from matching_engine.book import BookEntry, RestingOrder
+from matching_engine.book import RestingOrder
 from matching_engine.domain import MAX_INT64, CancelAll, NewOrder
 from matching_engine.events import OrderCancelled
 from matching_engine.gateway.deps import Symbol, market_or_404, socket_market, stream
@@ -34,9 +34,8 @@ async def open_orders(request: Request, symbol: Symbol, account: Account) -> Ope
     """Resting orders in book priority order, then parked stops in arrival order."""
     worker = market_or_404(request, symbol)
     spec, engine = worker.spec, worker.engine
-    # shortcut: scans every resting order; add a per-account index if books get deep
-    orders = [_resting(spec, e) for e in engine.book.entries() if e.account == account]
-    orders += [_parked(spec, o) for o in engine.stops.values() if o.account == account]
+    orders = [_resting(spec, o) for o in engine.book.orders_of(account)]
+    orders += [_parked(spec, o) for o in engine.stops.of(account)]
     return OpenOrdersResponse(symbol=spec.symbol, seq=engine.last_seq, orders=orders)
 
 
@@ -79,14 +78,13 @@ async def order_status(
     raise HTTPException(status.HTTP_404_NOT_FOUND, f"no order {order_id} for this account")
 
 
-def _resting(spec: MarketSpec, order: RestingOrder | BookEntry) -> OrderState:
-    qty = order.qty if isinstance(order, BookEntry) else order.remaining
+def _resting(spec: MarketSpec, order: RestingOrder) -> OrderState:
     return OrderState(
         order_id=order.order_id,
         status="resting",
         side=order.side,
         price=spec.price(order.price),
-        quantity=spec.qty(qty),
+        quantity=spec.qty(order.remaining),
     )
 
 

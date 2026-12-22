@@ -27,12 +27,15 @@ class RejectReason(StrEnum):
     DUPLICATE_CLIENT_ORDER_ID = "duplicate_client_order_id"
     CANCEL_ONLY = "cancel_only"
     MARKET_HALTED = "market_halted"
+    INVALID_EXPIRY = "invalid_expiry"
+    NOT_ALLOWED_IN_AUCTION = "not_allowed_in_auction"
 
 
 class CancelReason(StrEnum):
     USER = "user"  # an explicit CancelOrder
     UNFILLED = "unfilled"  # IOC or market remainder with nothing left to cross
     SELF_TRADE = "self_trade"  # removed by self-trade prevention
+    EXPIRED = "expired"  # a good-till-date order reached its date
 
 
 class OrderAccepted(
@@ -48,10 +51,17 @@ class OrderAccepted(
     price: int
     qty: int
     stop_price: int = 0  # non-zero: parked as a stop, not yet live
+    display_qty: int = 0
+    expire_at: int = 0
+    trail: int = 0
 
 
 class Trade(msgspec.Struct, frozen=True, gc=False, tag="trade"):
-    """A fill. Always at the maker's (resting) price."""
+    """A fill, at the maker's (resting) price, or at the clearing price of an auction.
+
+    ``maker_remaining`` is what still shows of the maker: 0 only once the order
+    is gone, so an iceberg's hidden reserve is never disclosed.
+    """
 
     seq: int
     ts: int

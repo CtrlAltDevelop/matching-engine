@@ -11,6 +11,7 @@ from pathlib import Path
 
 import msgspec
 
+from matching_engine.domain import OPTIONAL_FIELDS
 from matching_engine.journal import Journal, read_history
 from matching_engine.snapshot import SnapshotError
 from matching_engine.wal import WalCorruptionError
@@ -75,8 +76,16 @@ def export(market_dir: Path, *, events: bool, from_seq: int) -> int:
 
 
 def _tagged(struct: msgspec.Struct) -> dict[str, object]:
-    """Every field, defaults included (``to_builtins`` would omit some)."""
-    return {"type": struct.__struct_config__.tag} | msgspec.structs.asdict(struct)
+    """Every field, defaults included (``to_builtins`` would omit some).
+
+    The order-type fields added in 0.4 appear only when used, so lines for
+    other orders keep their shape.
+    """
+    fields = msgspec.structs.asdict(struct)
+    for name in OPTIONAL_FIELDS:
+        if not fields.get(name, 1):
+            del fields[name]
+    return {"type": struct.__struct_config__.tag} | fields
 
 
 def main(argv: list[str] | None = None) -> int:

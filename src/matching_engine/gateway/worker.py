@@ -20,14 +20,15 @@ a half-applied command.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from matching_engine.domain import Command, SequencedCommand
+from matching_engine.domain import Command, ExpireOrders, MarketMode, SequencedCommand
 from matching_engine.engine import MatchingEngine
-from matching_engine.events import Event, OrderRejected, Trade
+from matching_engine.events import CancelReason, Event, OrderCancelled, OrderRejected, Trade
 from matching_engine.gateway.history import ClosedOrders, TradeHistory
 from matching_engine.gateway.limits import Limits
 from matching_engine.gateway.marketdata import MarketDataHub
@@ -52,6 +53,16 @@ class _Request:
 
 
 _STOP = object()
+EXPIRY_POLL_SECONDS = 0.2
+
+
+def _answer(command: Command, events: list[Event]) -> list[Event]:
+    """What one caller is told: other orders that expired on the way are not its business."""
+    if type(command) is ExpireOrders:
+        return events
+    return [
+        e for e in events if not (type(e) is OrderCancelled and e.reason is CancelReason.EXPIRED)
+    ]
 
 
 class MarketWorker:
@@ -77,6 +88,8 @@ class MarketWorker:
         self.limits = limits or Limits()
         self.history = TradeHistory()
         self._journal = journal
+        self._clock = clock
+        self._expiry_task: asyncio.Task[None] | None = None
         self._sequencer = Sequencer(report.last_seq + 1, report.last_ts, clock)
         self._queue: asyncio.Queue[_Request | object] = asyncio.Queue(maxsize=queue_max)
         self._batch_max = batch_max
@@ -99,9 +112,12 @@ class MarketWorker:
         self._journal.open(self._sequencer.next_seq)
         self._accepting = True
         self._task = asyncio.create_task(self._run(), name=f"market:{self.spec.symbol}")
+        self._expiry_task = asyncio.create_task(self._expire_due())
 
     async def stop(self) -> None:
         """Finish everything already queued, checkpoint, and close the log."""
+        if self._expiry_task is not None:
+            self._expiry_task.cancel()
         self._accepting = False
         if self._task is not None and not self._task.done():
             await self._queue.put(_STOP)
@@ -121,6 +137,17 @@ class MarketWorker:
         except asyncio.QueueFull:
             raise MarketUnavailableError(f"{self.spec.symbol} is overloaded") from None
         return await request.future
+
+    async def _expire_due(self) -> None:
+        """Log an expiry when a good-till-date order is due and nothing else has arrived."""
+        while True:
+            await asyncio.sleep(EXPIRY_POLL_SECONDS)
+            due = self.engine.next_expiry()
+            if not due or due > self._clock() or self.engine.mode is MarketMode.HALTED:
+                continue
+            # a full or failed queue: the next command expires it, or the next poll
+            with contextlib.suppress(MarketUnavailableError):
+                await self.submit(lambda _seq: ExpireOrders())
 
     async def _run(self) -> None:
         batch: list[_Request] = []
@@ -173,7 +200,7 @@ class MarketWorker:
             events = process(sc)
             published += events
             if not request.future.done():  # the caller may have disconnected
-                request.future.set_result((sc, events))
+                request.future.set_result((sc, _answer(sc.command, events)))
         self.commands += len(batch)
         self.batches += 1
         for event in published:

@@ -84,7 +84,7 @@ def _resting(spec: MarketSpec, order: RestingOrder) -> OrderState:
         status="resting",
         side=order.side,
         price=spec.price(order.price),
-        quantity=spec.qty(order.remaining),
+        quantity=spec.qty(order.remaining + order.hidden),
     )
 
 
@@ -94,7 +94,7 @@ def _parked(spec: MarketSpec, order: NewOrder) -> OrderState:
         status="pending",
         side=order.side,
         price=spec.price(order.price) if order.price else None,
-        stop_price=spec.price(order.stop_price),
+        stop_price=spec.price(order.stop_price) if order.stop_price else None,
         quantity=spec.qty(order.qty),
     )
 

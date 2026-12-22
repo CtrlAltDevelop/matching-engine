@@ -8,6 +8,44 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-22
+
+### Added
+
+- Iceberg (`display_quantity`), good-till-date (`expire_at`) and trailing stop
+  (`trail_offset`) orders.
+- Call auction mode (`auction`); reopening uncrosses at a single price.
+- Batch order entry and amend, and cancel and amend by `client_order_id`.
+- Cancel-on-disconnect on the account socket.
+- Per-order feed, `?feed=orders`.
+- `GET /markets/{symbol}/ticker`.
+- `ME_REBUILD_HISTORY=1` refills trades and candles from the WAL after a restart.
+
+### Fixed
+
+- `verify` on a mistyped path no longer creates it and reports ok; it exits 1.
+- Pruning no longer counts a damaged snapshot, which could discard the last good
+  one.
+- `export | head` no longer reports "export failed".
+
+### Performance
+
+- Parked stops are indexed by price, and candle queries stop once they have
+  enough. Mass cancel and open-orders queries use a per-account index built on
+  first use.
+- The new order types make plain matching somewhat slower (roughly 10 to 20% in
+  the in-process benchmark on an Apple M4).
+
+### Compatibility
+
+- Logs and snapshots from 0.3 load and replay identically. 0.3 cannot read a log
+  that uses the new order types (record kind 8), expiry (kind 9) or auction
+  mode.
+- `Journal` creates its directories when opened for writing, not when
+  constructed.
+- A command's events can now begin with `order_cancelled` (`expired`) for other
+  orders. The gateway leaves them out of the caller's response.
+
 ## [0.3.0] — 2026-12-15
 
 ### Added

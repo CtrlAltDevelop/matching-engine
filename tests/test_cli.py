@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -33,3 +35,35 @@ def test_verify_fails_on_a_corrupted_log(
 
     assert main(["verify", str(tmp_path)]) == 1
     assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def test_verify_refuses_a_directory_that_holds_no_market(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mistyped = tmp_path / "BTC-USTD"
+
+    assert main(["verify", str(mistyped)]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert not mistyped.exists()
+
+
+def test_export_into_a_closed_pipe_is_not_a_failure(tmp_path: Path) -> None:
+    journal = Journal(tmp_path, fsync=False)
+    journal.open(next_seq=1)
+    for seq in range(1, 5001):  # far more than a pipe buffers
+        journal.append(SequencedCommand(seq, seq, NewOrder(seq, 1, Side.BUY, 100, 5)))
+    journal.close()
+    export = subprocess.Popen(
+        [sys.executable, "-m", "matching_engine", "export", str(tmp_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert export.stdout is not None
+    assert export.stderr is not None
+    export.stdout.readline()
+    export.stdout.close()  # what `| head -1` does
+
+    errors = export.stderr.read().decode()
+
+    assert export.wait(timeout=30) == 0, errors
+    assert errors == ""

@@ -212,3 +212,24 @@ def test_a_missing_segment_is_reported_not_skipped(tmp_path: Path) -> None:
 
     with pytest.raises(WalCorruptionError, match="missing"):
         Journal(tmp_path, fsync=False).recover()
+
+
+def test_pruning_does_not_count_a_corrupt_snapshot(tmp_path: Path) -> None:
+    live = Market(tmp_path)
+    live.run(FLOW[:500])
+    live.checkpoint()
+    live.run(FLOW[500:1_000])
+    live.checkpoint()
+    live.close()
+    bad = tmp_path / "snapshots" / f"{1_000:020d}.snap"
+    data = bytearray(bad.read_bytes())
+    data[-10] ^= 0xFF
+    bad.write_bytes(bytes(data))
+
+    restarted = Market(tmp_path)
+    restarted.run(FLOW[1_000:1_500])
+    restarted.checkpoint()
+    restarted.close()
+
+    good = [int(p.stem) for p in sorted((tmp_path / "snapshots").glob("*.snap")) if p != bad]
+    assert good == [500, 1_500]

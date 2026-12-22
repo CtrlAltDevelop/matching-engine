@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -32,6 +33,9 @@ def serve(host: str, port: int, *, access_log: bool) -> None:
 
 def verify(market_dir: Path) -> int:
     """Recover a market read-only and print what was found. Exit 1 on corruption."""
+    if not (market_dir / "wal").is_dir():
+        print(json.dumps({"ok": False, "error": f"{market_dir}: not a market directory"}, indent=2))
+        return 1
     try:
         engine, report = Journal(market_dir, fsync=False).recover(repair=False)
     except (WalCorruptionError, SnapshotError) as exc:
@@ -59,6 +63,11 @@ def export(market_dir: Path, *, events: bool, from_seq: int) -> int:
             if caused is not None:
                 line["events"] = [_tagged(e) for e in caused]
             print(msgspec.json.encode(line).decode())
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader has what it wanted (`| head`). Point stdout elsewhere so the
+        # interpreter's final flush does not fail on the closed pipe.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     except (OSError, WalCorruptionError, SnapshotError) as exc:
         print(f"export failed: {exc}", file=sys.stderr)
         return 1

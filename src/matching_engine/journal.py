@@ -29,7 +29,7 @@ import msgspec
 from matching_engine.domain import SequencedCommand
 from matching_engine.engine import MatchingEngine
 from matching_engine.events import Event
-from matching_engine.snapshot import SnapshotError, read_snapshot, write_snapshot
+from matching_engine.snapshot import SnapshotError, is_intact, read_snapshot, write_snapshot
 from matching_engine.wal import SegmentReader, SegmentWriter, TornTail, WalCorruptionError
 
 log = logging.getLogger(__name__)
@@ -56,8 +56,7 @@ class Journal:
         self.keep_snapshots = keep_snapshots
         self.wal_dir = root / "wal"
         self.snapshot_dir = root / "snapshots"
-        self.wal_dir.mkdir(parents=True, exist_ok=True)
-        self.snapshot_dir.mkdir(parents=True, exist_ok=True)
+        self._corrupt: set[Path] = set()  # failed to verify: never counted when pruning
         self._writer: SegmentWriter | None = None
         self._segment_first_seq = 0
 
@@ -96,6 +95,7 @@ class Journal:
             except SnapshotError as exc:
                 log.error("skipping snapshot: %s", exc)
                 rejected.append(path.name)
+                self._corrupt.add(path)
                 continue
             return engine, snap.last_ts, rejected
         return MatchingEngine(), 0, rejected
@@ -104,6 +104,8 @@ class Journal:
 
     def open(self, next_seq: int) -> None:
         """Start appending after recovery: onto the newest segment, or a new one."""
+        self.wal_dir.mkdir(parents=True, exist_ok=True)
+        self.snapshot_dir.mkdir(parents=True, exist_ok=True)
         segments = self._segments()
         if segments:
             self._segment_first_seq, path = segments[-1]
@@ -129,6 +131,7 @@ class Journal:
         """
         assert self._writer is not None
         write_snapshot(self._snapshot_path(seq), blob, fsync=self.fsync)
+        self._corrupt.discard(self._snapshot_path(seq))
         if self._segment_first_seq != seq + 1:
             self._writer.close()
             self._segment_first_seq = seq + 1
@@ -142,7 +145,14 @@ class Journal:
 
     def _prune(self) -> None:
         """Drop snapshots beyond the retention count and segments none of them need."""
-        snapshots = self._snapshots()
+        # A damaged file is no fallback: it must not take a good snapshot's place.
+        snapshots = [
+            (seq, path)
+            for seq, path in self._snapshots()
+            if path not in self._corrupt and is_intact(path)
+        ]
+        if not snapshots:
+            return
         for _, path in snapshots[: -self.keep_snapshots]:
             path.unlink()
         oldest_kept = snapshots[-self.keep_snapshots :][0][0]

@@ -101,15 +101,26 @@ def _parked(spec: MarketSpec, order: NewOrder) -> OrderState:
 
 @router.websocket("/markets/{symbol}/accounts/{account}/ws")
 async def account_feed(
-    ws: WebSocket, symbol: str, account: Annotated[int, Path(ge=1, le=MAX_INT64)]
+    ws: WebSocket,
+    symbol: str,
+    account: Annotated[int, Path(ge=1, le=MAX_INT64)],
+    cancel_on_disconnect: bool = False,
 ) -> None:
-    """One account's fills and triggered stops, live only: nothing is replayed."""
+    """One account's fills and triggered stops, live only: nothing is replayed.
+
+    With ``cancel_on_disconnect`` the account's orders on this market are
+    cancelled when its last such socket closes, for whatever reason.
+    """
     worker = await socket_market(ws, symbol)
     if worker is None:
         return
     await ws.accept()
     subscriber, hello = worker.hub.subscribe_account(account, worker.engine)
+    if cancel_on_disconnect:
+        worker.guard(account)
     try:
         await stream(ws, subscriber, hello)
     finally:
         worker.hub.unsubscribe(subscriber)
+        if cancel_on_disconnect:
+            worker.release(account)

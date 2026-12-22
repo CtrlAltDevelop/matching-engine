@@ -27,6 +27,7 @@ CLOSED_ORDERS_KEPT = 10_000  # per market
 TRADES_KEPT = 10_000
 MINUTES_KEPT = 7 * 24 * 60  # one-minute candles with trades: at least a week
 MINUTE_NS = 60 * 10**9
+DAY_MINUTES = 24 * 60
 
 # These refuse a cancel or amend of some order; they say nothing about the order itself.
 _NOT_AN_OUTCOME = frozenset({RejectReason.UNKNOWN_ORDER, RejectReason.NOT_ORDER_OWNER})
@@ -113,6 +114,16 @@ class TradeHistory:
                 self._minutes[-1] = self._minutes[-1].add(candle)
             else:
                 self._minutes.append(candle)
+
+    def day(self, now_ns: int) -> Candle | None:
+        """The last 24 hours, this minute included, as one candle; ``None`` if no trade."""
+        since = now_ns - now_ns % MINUTE_NS - (DAY_MINUTES - 1) * MINUTE_NS
+        total: Candle | None = None
+        for minute in reversed(self._minutes):
+            if minute.start < since:
+                break
+            total = minute if total is None else minute.add(total)
+        return total
 
     def recent(self, limit: int) -> list[Trade]:
         """Up to ``limit`` newest trades, oldest first."""

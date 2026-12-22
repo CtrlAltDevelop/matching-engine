@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -48,12 +49,15 @@ class RecoveryReport(msgspec.Struct, frozen=True):
 
 
 class Journal:
-    def __init__(self, root: Path, *, fsync: bool = True, keep_snapshots: int = 2) -> None:
+    def __init__(
+        self, root: Path, *, fsync: bool = True, keep_snapshots: int = 2, history_seconds: int = 0
+    ) -> None:
         if keep_snapshots < 1:
             raise ValueError("keep at least one snapshot")
         self.root = root
         self.fsync = fsync
         self.keep_snapshots = keep_snapshots
+        self.history_seconds = history_seconds  # also keep any log written this recently
         self.wal_dir = root / "wal"
         self.snapshot_dir = root / "snapshots"
         self._corrupt: set[Path] = set()  # failed to verify: never counted when pruning
@@ -153,13 +157,44 @@ class Journal:
         ]
         if not snapshots:
             return
-        for _, path in snapshots[: -self.keep_snapshots]:
-            path.unlink()
+        newest = {path for _, path in snapshots[-self.keep_snapshots :]}
         oldest_kept = snapshots[-self.keep_snapshots :][0][0]
+        if self.history_seconds:
+            snapshots, horizon = self._history_anchors(snapshots, newest)
+            oldest_kept = min(horizon, oldest_kept)
+        for seq, path in snapshots:
+            if path not in newest and (not self.history_seconds or seq < oldest_kept):
+                path.unlink()
         segments = self._segments()
         for (_, path), (next_first, _) in itertools.pairwise(segments):
             if next_first - 1 <= oldest_kept:
                 path.unlink()
+
+    def _history_anchors(
+        self, snapshots: list[tuple[int, Path]], newest: set[Path]
+    ) -> tuple[list[tuple[int, Path]], int]:
+        """Thin older snapshots to a few spread over the history window.
+
+        Replay has to start from a snapshot, so one older than the window is
+        kept with all the log after it. Returns the survivors and that one's
+        seq (0 while none is old enough, so no log is dropped).
+        """
+        spacing = self.history_seconds / 7
+        cutoff = time.time() - self.history_seconds
+        kept: list[tuple[int, Path]] = []
+        last = float("-inf")
+        horizon = 0
+        for seq, path in snapshots:
+            written = path.stat().st_mtime
+            if written - last >= spacing:
+                last = written
+            elif path not in newest:
+                path.unlink()
+                continue
+            kept.append((seq, path))
+            if written < cutoff:
+                horizon = seq
+        return kept, horizon
 
     # -- layout -------------------------------------------------------------
 

@@ -28,6 +28,7 @@ class Settings:
     price_band_pct: Decimal | None = None  # how far a limit may be from the last trade
     max_order_qty: Mapping[str, Decimal] = field(default_factory=dict)  # per symbol
     admin_token: str = field(default="", repr=False)  # empty: no admin route
+    rebuild_history: bool = False  # replay the WAL at startup to refill trades and candles
 
     def __post_init__(self) -> None:
         token = self.admin_token
@@ -59,6 +60,8 @@ class Settings:
             price_band_pct=_band(env.get("ME_PRICE_BAND_PCT", "")),
             max_order_qty=_max_qty(env.get("ME_MAX_ORDER_QTY", "")),
             admin_token=env.get("ME_ADMIN_TOKEN", ""),
+            rebuild_history=env.get("ME_REBUILD_HISTORY", "0").lower()
+            in {"1", "true", "yes", "on"},
         )
 
 

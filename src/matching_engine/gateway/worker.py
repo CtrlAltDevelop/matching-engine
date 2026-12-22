@@ -26,7 +26,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from matching_engine.domain import Command, ExpireOrders, MarketMode, SequencedCommand
+from matching_engine.domain import CancelAll, Command, ExpireOrders, MarketMode, SequencedCommand
 from matching_engine.engine import MatchingEngine
 from matching_engine.events import CancelReason, Event, OrderCancelled, OrderRejected, Trade
 from matching_engine.gateway.history import ClosedOrders, TradeHistory
@@ -46,13 +46,14 @@ class MarketUnavailableError(Exception):
 
 @dataclass(slots=True)
 class _Request:
-    build: Callable[[int], Command]  # receives the seq, so a new order can use it as its id
+    build: Build  # receives the seq, so a new order can use it as its id
     future: asyncio.Future[tuple[SequencedCommand, list[Event]]] = field(
         default_factory=lambda: asyncio.get_running_loop().create_future()
     )
 
 
 _STOP = object()
+type Build = Callable[[int], Command]
 EXPIRY_POLL_SECONDS = 0.2
 
 
@@ -98,6 +99,8 @@ class MarketWorker:
         self._task: asyncio.Task[None] | None = None
         self._accepting = False
         self.failure: BaseException | None = None
+        self._guards: dict[int, int] = {}  # account -> open cancel-on-disconnect sockets
+        self._cancels: set[asyncio.Task[None]] = set()
         # Counted since this process started, for /metrics.
         self.commands = 0
         self.batches = 0
@@ -118,6 +121,8 @@ class MarketWorker:
         """Finish everything already queued, checkpoint, and close the log."""
         if self._expiry_task is not None:
             self._expiry_task.cancel()
+        if self._cancels:  # let disconnect cancels reach the log before the queue closes
+            await asyncio.wait(self._cancels)
         self._accepting = False
         if self._task is not None and not self._task.done():
             await self._queue.put(_STOP)
@@ -127,16 +132,48 @@ class MarketWorker:
                 await self._checkpoint()
             self._journal.close()
 
-    async def submit(self, build: Callable[[int], Command]) -> tuple[SequencedCommand, list[Event]]:
+    async def submit(self, build: Build) -> tuple[SequencedCommand, list[Event]]:
         """Queue one command and wait until it is durable and applied."""
+        return (await self.submit_many([build]))[0]
+
+    async def submit_many(self, builds: list[Build]) -> list[tuple[SequencedCommand, list[Event]]]:
+        """Queue commands back to back, all or none, and wait until they are applied."""
         if not self._accepting:
             raise MarketUnavailableError(f"{self.spec.symbol} is not accepting orders")
-        request = _Request(build)
-        try:
+        if self._queue.maxsize - self._queue.qsize() < len(builds):
+            raise MarketUnavailableError(f"{self.spec.symbol} is overloaded")
+        requests = [_Request(build) for build in builds]
+        for request in requests:
             self._queue.put_nowait(request)
-        except asyncio.QueueFull:
-            raise MarketUnavailableError(f"{self.spec.symbol} is overloaded") from None
-        return await request.future
+        return await asyncio.gather(*(r.future for r in requests))
+
+    def now(self) -> int:
+        return self._clock()
+
+    def guard(self, account: int) -> None:
+        """Cancel the account's orders once every guarding connection has gone."""
+        self._guards[account] = self._guards.get(account, 0) + 1
+
+    def release(self, account: int) -> None:
+        self._guards[account] -= 1
+        if self._guards[account]:
+            return
+        del self._guards[account]
+        task = asyncio.create_task(self._cancel_for(account))
+        self._cancels.add(task)
+        task.add_done_callback(self._cancels.discard)
+
+    async def _cancel_for(self, account: int) -> None:
+        # A full queue must not leave the orders behind: keep trying while the market runs.
+        while self._accepting:
+            try:
+                _, events = await self.submit(lambda _seq: CancelAll(account))
+            except MarketUnavailableError:
+                await asyncio.sleep(EXPIRY_POLL_SECONDS)
+                continue
+            if any(type(e) is OrderRejected for e in events):
+                log.warning("%s: cancel on disconnect refused, market halted", self.spec.symbol)
+            return
 
     async def _expire_due(self) -> None:
         """Log an expiry when a good-till-date order is due and nothing else has arrived."""

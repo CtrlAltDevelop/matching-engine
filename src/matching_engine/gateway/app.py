@@ -3,61 +3,43 @@
 from __future__ import annotations
 
 import itertools
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from decimal import Decimal
+from pathlib import Path as FilePath
 from typing import Annotated
 
-import msgspec
-from fastapi import (
-    APIRouter,
-    FastAPI,
-    HTTPException,
-    Path,
-    Query,
-    Request,
-    Response,
-    WebSocket,
-    status,
-)
+from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response, WebSocket, status
 
 from matching_engine import __version__
-from matching_engine.domain import MAX_INT64, CancelOrder, NewOrder, Side
-from matching_engine.events import (
-    Event,
-    OrderCancelled,
-    OrderRejected,
-    OrderReplaced,
-    RejectReason,
-)
-from matching_engine.gateway import accounts, admin, metrics
+from matching_engine.domain import Side
+from matching_engine.gateway import accounts, admin, metrics, orders
 from matching_engine.gateway.config import Settings
 from matching_engine.gateway.deps import Symbol, market_or_404, socket_market, stream
-from matching_engine.gateway.history import MINUTE_NS
+from matching_engine.gateway.history import MINUTE_NS, MINUTES_KEPT, TradeHistory
 from matching_engine.gateway.limits import market_limits
 from matching_engine.gateway.marketdata import MarketDataHub
 from matching_engine.gateway.schemas import (
     INTERVAL_MINUTES,
     BookOrder,
     BookResponse,
-    CancelResponse,
     CandlesResponse,
     CandleView,
     DepthResponse,
     Interval,
     MarketInfo,
-    OrderRequest,
-    OrderResponse,
     PublicTrade,
-    ReplaceRequest,
-    ReplaceResponse,
+    TickerResponse,
     TradesResponse,
-    order_outcome,
     render_depth,
-    render_event,
 )
-from matching_engine.gateway.worker import MarketUnavailableError, MarketWorker
-from matching_engine.journal import Journal
+from matching_engine.gateway.worker import MarketWorker
+from matching_engine.journal import Journal, read_history
+from matching_engine.snapshot import SnapshotError
+from matching_engine.wal import WalCorruptionError
 
+log = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -83,6 +65,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.include_router(router)
+    app.include_router(orders.router)
     if settings.account_api:
         app.include_router(accounts.router)
     if settings.admin_token:
@@ -96,12 +79,17 @@ def open_markets(settings: Settings) -> dict[str, MarketWorker]:
     workers = {}
     limits = market_limits(settings)  # before any market is opened, so a bad limit is clean
     for spec in settings.markets:
-        journal = Journal(settings.data_dir / spec.symbol, fsync=settings.fsync)
+        journal = Journal(
+            settings.data_dir / spec.symbol,
+            fsync=settings.fsync,
+            # as far back as the candles go, or there is nothing to rebuild them from
+            history_seconds=MINUTES_KEPT * 60 if settings.rebuild_history else 0,
+        )
         engine, report = journal.recover()
         hub = MarketDataHub(
             spec, depth_levels=settings.depth_levels, subscriber_queue=settings.subscriber_queue
         )
-        workers[spec.symbol] = MarketWorker(
+        worker = workers[spec.symbol] = MarketWorker(
             spec,
             journal,
             engine,
@@ -113,7 +101,24 @@ def open_markets(settings: Settings) -> dict[str, MarketWorker]:
             track_closed=settings.account_api,
             limits=limits[spec.symbol],
         )
+        if settings.rebuild_history:
+            rebuild_history(worker.history, journal.root)
     return workers
+
+
+def rebuild_history(history: TradeHistory, root: FilePath) -> None:
+    """Refill trades and candles from what is left of the WAL.
+
+    History is a convenience: a log that cannot be replayed for it is reported
+    and the market opens anyway.
+    """
+    try:
+        for _, events in read_history(root, events=True):
+            history.record(events or ())
+    except FileNotFoundError:
+        pass  # a new market has no log yet
+    except (OSError, WalCorruptionError, SnapshotError) as exc:
+        log.warning("could not rebuild history for %s: %s", root.name, exc)
 
 
 @router.get("/healthz")
@@ -148,110 +153,6 @@ async def list_markets(request: Request) -> list[MarketInfo]:
             )
         )
     return infos
-
-
-@router.post("/markets/{symbol}/orders")
-async def place_order(request: Request, symbol: Symbol, body: OrderRequest) -> OrderResponse:
-    worker = market_or_404(request, symbol)
-    try:
-        template = body.to_command(worker.spec, order_id=0)
-        # A retry must get its first answer, even if the price has since moved away.
-        known = worker.engine.client_orders.get((template.account, template.client_order_id))
-        if known is None or not _is_retry(known.order, template):
-            reference = template.stop_price or worker.engine.last_trade_price
-            worker.limits.check(template.qty, template.price, reference)
-    except ValueError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-    try:
-        # The order id is the sequence number, assigned inside the worker.
-        sc, events = await worker.submit(
-            lambda seq: msgspec.structs.replace(template, order_id=seq)
-        )
-    except MarketUnavailableError as exc:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-    order = msgspec.structs.replace(template, order_id=sc.seq)
-    seq, duplicate = sc.seq, False
-    if order.client_order_id and _repeats_a_client_id(events):
-        original = worker.engine.client_orders.get((order.account, order.client_order_id))
-        if original is not None and _is_retry(original.order, order):
-            order, events, duplicate = original.order, original.events, True
-            seq = events[0].seq
-    outcome, filled = order_outcome(order, events)
-    return OrderResponse(
-        order_id=order.order_id,
-        seq=seq,
-        duplicate=duplicate,
-        status=outcome,
-        filled_quantity=worker.spec.qty(filled),
-        events=[render_event(worker.spec, e) for e in events],
-    )
-
-
-def _is_retry(first: NewOrder, again: NewOrder) -> bool:
-    """Whether ``again`` asks for what ``first`` did, order id aside.
-
-    Accounts are not authenticated and ids can be guessable, so knowing an id
-    alone must not return another caller's order.
-    """
-    return first == msgspec.structs.replace(again, order_id=first.order_id)
-
-
-def _repeats_a_client_id(events: list[Event]) -> bool:
-    first = events[0]
-    return (
-        isinstance(first, OrderRejected) and first.reason is RejectReason.DUPLICATE_CLIENT_ORDER_ID
-    )
-
-
-@router.delete("/markets/{symbol}/orders/{order_id}")
-async def cancel_order(
-    request: Request,
-    symbol: Symbol,
-    order_id: Annotated[int, Path(ge=1, le=MAX_INT64)],
-    account: Annotated[int, Query(ge=1, le=MAX_INT64)],
-) -> CancelResponse:
-    worker = market_or_404(request, symbol)
-    try:
-        sc, events = await worker.submit(lambda _seq: CancelOrder(order_id, account))
-    except MarketUnavailableError as exc:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-    cancelled = any(isinstance(e, OrderCancelled) for e in events)
-    return CancelResponse(
-        order_id=order_id,
-        seq=sc.seq,
-        status="cancelled" if cancelled else "rejected",
-        events=[render_event(worker.spec, e) for e in events],
-    )
-
-
-@router.patch("/markets/{symbol}/orders/{order_id}")
-async def replace_order(
-    request: Request,
-    symbol: Symbol,
-    order_id: Annotated[int, Path(ge=1, le=MAX_INT64)],
-    account: Annotated[int, Query(ge=1, le=MAX_INT64)],
-    body: ReplaceRequest,
-) -> ReplaceResponse:
-    worker = market_or_404(request, symbol)
-    try:
-        command = body.to_command(worker.spec, order_id, account)
-        # An amend that keeps its price (to shrink it, say) is not a new price to check.
-        resting = worker.engine.book.orders.get(order_id)
-        price = 0 if resting is not None and resting.price == command.price else command.price
-        worker.limits.check(command.qty, price, worker.engine.last_trade_price)
-    except ValueError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-    try:
-        sc, events = await worker.submit(lambda _seq: command)
-    except MarketUnavailableError as exc:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-    replaced = any(isinstance(e, OrderReplaced) for e in events)
-    return ReplaceResponse(
-        order_id=order_id,
-        seq=sc.seq,
-        status="replaced" if replaced else "rejected",
-        events=[render_event(worker.spec, e) for e in events],
-    )
 
 
 @router.get("/markets/{symbol}/depth")
@@ -302,6 +203,36 @@ async def trades(
     )
 
 
+@router.get("/markets/{symbol}/ticker")
+async def ticker(request: Request, symbol: Symbol) -> TickerResponse:
+    worker = market_or_404(request, symbol)
+    spec, engine = worker.spec, worker.engine
+    bid, ask = engine.book.best_bid(), engine.book.best_ask()
+    last = engine.last_trade_price
+    day = worker.history.day(worker.now())
+    out = TickerResponse(
+        symbol=spec.symbol,
+        last_price=spec.price(last) if last else None,
+        best_bid=None if bid is None else spec.price(bid),
+        best_ask=None if ask is None else spec.price(ask),
+        volume=spec.qty(day.volume if day else 0),
+        trades=day.trades if day else 0,
+    )
+    if day is None:
+        return out
+    change = day.close - day.open
+    percent = (Decimal(change * 100) / day.open).quantize(Decimal("0.01"))
+    return out.model_copy(
+        update={
+            "open": spec.price(day.open),
+            "high": spec.price(day.high),
+            "low": spec.price(day.low),
+            "price_change": spec.price(change),
+            "price_change_percent": str(percent),
+        }
+    )
+
+
 @router.get("/markets/{symbol}/candles")
 async def candles(
     request: Request,
@@ -335,12 +266,17 @@ async def feed(ws: WebSocket, symbol: str, feed: str = "depth") -> None:
     """Depth snapshot on connect, then trades and depth changes as they happen.
 
     ``?feed=incremental`` sends changed levels only, numbered by ``feed_seq``.
+    ``?feed=orders`` (L3) sends every order, then each change to one.
     """
     worker = await socket_market(ws, symbol)
     if worker is None:
         return
     hub = worker.hub
-    subscribe = {"depth": hub.subscribe, "incremental": hub.subscribe_incremental}.get(feed)
+    subscribe = {
+        "depth": hub.subscribe,
+        "incremental": hub.subscribe_incremental,
+        "orders": hub.subscribe_l3,
+    }.get(feed)
     if subscribe is None:
         await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="unknown feed")
         return

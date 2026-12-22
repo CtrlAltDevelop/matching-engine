@@ -115,6 +115,26 @@ class ReplaceRequest(BaseModel):
         )
 
 
+MAX_BATCH = 100
+
+
+class BatchOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    orders: list[OrderRequest] = Field(min_length=1, max_length=MAX_BATCH)
+
+
+class BatchReplaceItem(ReplaceRequest):
+    order_id: int = Field(ge=1, le=MAX_INT64)
+    account: int = Field(ge=1, le=MAX_INT64)
+
+
+class BatchReplaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    orders: list[BatchReplaceItem] = Field(min_length=1, max_length=MAX_BATCH)
+
+
 class ReplaceResponse(BaseModel):
     order_id: int
     seq: int
@@ -129,6 +149,14 @@ class OrderResponse(BaseModel):
     filled_quantity: str
     events: list[dict[str, Any]]
     duplicate: bool = False  # this answers an earlier order with the same client_order_id
+
+
+class BatchOrderResponse(BaseModel):
+    results: list[OrderResponse]  # in request order
+
+
+class BatchReplaceResponse(BaseModel):
+    results: list[ReplaceResponse]  # in request order
 
 
 class CancelResponse(BaseModel):
@@ -208,6 +236,22 @@ class MarketInfo(BaseModel):
     best_bid: str | None
     best_ask: str | None
     mode: MarketMode
+
+
+class TickerResponse(BaseModel):
+    """The last 24 hours, to the minute, since this gateway has history for them."""
+
+    symbol: str
+    last_price: str | None  # the engine's last trade, however old
+    best_bid: str | None
+    best_ask: str | None
+    open: str | None = None  # this and the rest: None if nothing traded in the window
+    high: str | None = None
+    low: str | None = None
+    price_change: str | None = None
+    price_change_percent: str | None = None
+    volume: str
+    trades: int
 
 
 class DepthResponse(BaseModel):

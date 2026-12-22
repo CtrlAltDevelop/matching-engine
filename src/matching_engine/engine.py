@@ -227,7 +227,7 @@ class MatchingEngine:
             refused = self._refused_by_mode(cmd, seq, sc.ts)
             if refused is not None:
                 return [refused]
-        expired: list[Event] = []
+        expired: list[Event] | None = None  # no list per command: it would feed the GC
         if self._expiries and self._expiries[0][0] <= sc.ts:
             expired = self._expire(seq, sc.ts)
         if type(cmd) is NewOrder:
@@ -242,14 +242,14 @@ class MatchingEngine:
             events = self._cancel_all(cmd, seq, sc.ts)
         elif type(cmd) is SetMode:
             events, due = self._set_mode(cmd, seq, sc.ts)
-            expired += due
+            expired = (expired or []) + due
         elif type(cmd) is ReplaceOrder:
             events = self._replace(cmd, seq, sc.ts)
         else:
             assert type(cmd) is ExpireOrders
             events = []
         # Nothing fires while an auction collects, or while its book is still crossed.
-        if self.stops and self.mode is not MarketMode.AUCTION and not self.book.crossed():
+        if self.stops.orders and self.mode is not MarketMode.AUCTION and not self.book.crossed():
             self._trigger_stops(events, seq, sc.ts)
         if key is not None:
             assert type(cmd) is NewOrder
@@ -266,7 +266,7 @@ class MatchingEngine:
         expiries = self._expiries
         while expiries and expiries[0][0] <= ts:
             when, order_id = heapq.heappop(expiries)
-            due = self.stops.get(order_id) or self.book.orders.get(order_id)
+            due = self.stops.orders.get(order_id) or self.book.orders.get(order_id)
             if due is not None and due.expire_at == when:
                 events += self._cancel(
                     CancelOrder(order_id, due.account), seq, ts, CancelReason.EXPIRED
@@ -446,24 +446,21 @@ class MatchingEngine:
             o.tif,
             o.price,
             o.qty,
-            display_qty=o.display_qty,
-            expire_at=o.expire_at,
+            0,
+            o.display_qty,
+            o.expire_at,
         )
 
     def _rest(self, o: NewOrder, qty: int) -> None:
+        if not (o.display_qty or o.expire_at):  # the hot path
+            self.book.add(RestingOrder(o.order_id, o.account, o.side, o.price, qty))
+            return
         visible = min(o.display_qty, qty) if o.display_qty else qty
-        self.book.add(
-            RestingOrder(
-                o.order_id,
-                o.account,
-                o.side,
-                o.price,
-                visible,
-                qty - visible,
-                o.display_qty,
-                o.expire_at,
-            )
+        hidden, peak = qty - visible, o.display_qty
+        order = RestingOrder(
+            o.order_id, o.account, o.side, o.price, visible, hidden, peak, o.expire_at
         )
+        self.book.add(order)
         self._expires(o.expire_at, o.order_id)
 
     def _collect(self, o: NewOrder, events: list[Event], seq: int, ts: int) -> None:
@@ -515,7 +512,7 @@ class MatchingEngine:
                 return RejectReason.INVALID_TIME_IN_FORCE
             if not ts < o.expire_at <= MAX_INT64:
                 return RejectReason.INVALID_EXPIRY
-        if o.order_id in self.book.orders or o.order_id in self.stops:
+        if o.order_id in self.book.orders or o.order_id in self.stops.orders:
             return RejectReason.DUPLICATE_ORDER_ID
         return None
 
@@ -636,7 +633,7 @@ class MatchingEngine:
     def _cancel(
         self, c: CancelOrder, seq: int, ts: int, why: CancelReason = CancelReason.USER
     ) -> list[Event]:
-        parked = self.stops.get(c.order_id)
+        parked = self.stops.orders.get(c.order_id)
         if parked is not None:
             if parked.account != c.account:
                 return [OrderRejected(seq, ts, c.order_id, c.account, RejectReason.NOT_ORDER_OWNER)]

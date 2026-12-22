@@ -213,7 +213,9 @@ class OrderBook:
         self.bids = BookSide(Side.BUY)
         self.asks = BookSide(Side.SELL)
         self.orders: dict[int, RestingOrder] = {}
-        self._accounts: dict[int, dict[int, RestingOrder]] = {}
+        # account -> its orders. Built by the first orders_of(), so a book that is never
+        # asked pays nothing for it.
+        self._accounts: dict[int, dict[int, RestingOrder]] | None = None
         self._arrivals = 0
         # order id -> ADDED, MOVED, CHANGED or REMOVED; None while nobody is listening.
         self.dirty: dict[int, int] | None = None
@@ -228,20 +230,19 @@ class OrderBook:
         self._arrivals += 1
         order.arrival = self._arrivals
         self.orders[order.order_id] = order
-        mine = self._accounts.get(order.account)
-        if mine is None:
-            mine = self._accounts[order.account] = {}
-        mine[order.order_id] = order
+        if self._accounts is not None:
+            self._index(self._accounts, order)
         if self.dirty is not None:
             self.dirty[order.order_id] = MOVED if order.order_id in self.dirty else ADDED
         self.side(order.side).add(order)
 
     def remove(self, order: RestingOrder) -> None:
         del self.orders[order.order_id]
-        mine = self._accounts[order.account]
-        del mine[order.order_id]
-        if not mine:
-            del self._accounts[order.account]
+        if self._accounts is not None:
+            mine = self._accounts[order.account]
+            del mine[order.order_id]
+            if not mine:
+                del self._accounts[order.account]
         if self.dirty is not None:
             if self.dirty.get(order.order_id) == ADDED:
                 del self.dirty[order.order_id]  # came and went unseen
@@ -276,7 +277,18 @@ class OrderBook:
 
     def orders_of(self, account: int) -> list[RestingOrder]:
         """One account's resting orders, in the order :meth:`entries` yields them."""
+        if self._accounts is None:
+            self._accounts = {}
+            for order in self.orders.values():
+                self._index(self._accounts, order)
         return sorted(self._accounts.get(account, {}).values(), key=_priority)
+
+    @staticmethod
+    def _index(accounts: dict[int, dict[int, RestingOrder]], order: RestingOrder) -> None:
+        mine = accounts.get(order.account)
+        if mine is None:
+            mine = accounts[order.account] = {}
+        mine[order.order_id] = order
 
     def best_bid(self) -> int | None:
         level = self.bids.best()

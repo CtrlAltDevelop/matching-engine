@@ -8,6 +8,8 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+- Search engines: canonical URL on the published web page.
+
 ## [0.4.0] — 2026-12-22
 
 ### Added

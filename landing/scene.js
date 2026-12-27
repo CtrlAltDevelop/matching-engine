@@ -8,7 +8,7 @@ const ACCENT_ASK = new THREE.Color(0xff5d6c);
 const ACCENT_CORE = new THREE.Color(0x4f8cff);
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.FogExp2(0x05070a, 0.055);
+scene.fog = new THREE.FogExp2(0x05070a, 0.03);
 
 const camera = new THREE.PerspectiveCamera(
   45,
@@ -25,7 +25,6 @@ const renderer = new THREE.WebGLRenderer({
   preserveDrawingBuffer: true,
 });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.setClearColor(0x05070a, 1);
 
 scene.add(new THREE.AmbientLight(0x30405a, 1.6));
@@ -93,13 +92,13 @@ function buildLevelRing({ color, radiusStart, levels, y, spin }) {
 
     ringGeo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
 
-    const size = 0.09 - i * 0.006;
+    const size = 0.16 - i * 0.01;
     const opacity = 0.95 - i * 0.1;
     const mat = new THREE.PointsMaterial({
       color,
-      size: Math.max(size, 0.035),
+      size: Math.max(size, 0.1),
       transparent: true,
-      opacity: Math.max(opacity, 0.35),
+      opacity: Math.max(opacity, 0.5),
       sizeAttenuation: true,
     });
 
@@ -190,11 +189,27 @@ window.addEventListener("pointermove", (e) => {
   pointer.y = (e.clientY / window.innerHeight) * 2 - 1;
 });
 
-window.addEventListener("resize", () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
-});
+// The canvas fills the hero; the book sits in the free band at its foot
+// (the hero's bottom padding), so nothing is drawn behind the text.
+const hero = canvas.parentElement;
+const ringTilt = 0.17; // camera height per unit of distance
+let distance = 13;
+function layout() {
+  const w = hero.clientWidth;
+  const h = hero.clientHeight;
+  const band = parseFloat(getComputedStyle(hero).paddingBottom);
+  const pxPerUnit = band / 4.6;
+  distance = h / (2 * Math.tan((camera.fov * Math.PI) / 360) * pxPerUnit);
+  camera.aspect = w / h;
+  scene.fog.density = 0.3 / distance;
+  camera.setViewOffset(w, h, 0, h / 2 - (h - band * 0.52), w, h);
+  camera.position.set(0, distance * ringTilt, distance);
+  camera.lookAt(0, 0, 0);
+  renderer.setSize(w, h, false);
+  renderer.render(scene, camera);
+}
+layout();
+new ResizeObserver(layout).observe(hero);
 
 const clock = new THREE.Clock();
 let nextPulseAt = 1.2;
@@ -215,42 +230,42 @@ function animateRing(ring, elapsed) {
 }
 
 function tick() {
+  requestAnimationFrame(tick);
+  if (window.scrollY > hero.clientHeight) return; // scrolled past the scene
+
   const elapsed = clock.getElapsedTime();
   const delta = Math.min(clock.getDelta(), 0.05);
 
-  if (!prefersReducedMotion) {
-    core.rotation.y = elapsed * 0.18;
-    core.rotation.x = Math.sin(elapsed * 0.3) * 0.15;
-    innerMesh.rotation.y = -elapsed * 0.4;
-    innerMesh.rotation.x = elapsed * 0.25;
+  core.rotation.y = elapsed * 0.18;
+  core.rotation.x = Math.sin(elapsed * 0.3) * 0.15;
+  innerMesh.rotation.y = -elapsed * 0.4;
+  innerMesh.rotation.x = elapsed * 0.25;
 
-    animateRing(bidRing, elapsed);
-    animateRing(askRing, elapsed);
+  animateRing(bidRing, elapsed);
+  animateRing(askRing, elapsed);
 
-    if (elapsed > nextPulseAt) {
-      spawnPulse();
-      nextPulseAt = elapsed + 0.35 + Math.random() * 0.9;
-    }
-
-    pulses.forEach((p) => {
-      if (!p.active) return;
-      p.t += delta * 1.1;
-      if (p.t >= 1) {
-        p.active = false;
-        p.mesh.visible = false;
-        return;
-      }
-      p.mesh.position.lerpVectors(p.from, new THREE.Vector3(0, 0, 0), p.t);
-      p.mesh.material.opacity = Math.sin(p.t * Math.PI);
-    });
-
-    camera.position.x += (pointer.x * 1.4 - camera.position.x) * 0.03;
-    camera.position.y += (2.2 - pointer.y * 0.8 - camera.position.y) * 0.03;
-    camera.lookAt(0, 0, 0);
+  if (elapsed > nextPulseAt) {
+    spawnPulse();
+    nextPulseAt = elapsed + 0.35 + Math.random() * 0.9;
   }
 
+  pulses.forEach((p) => {
+    if (!p.active) return;
+    p.t += delta * 1.1;
+    if (p.t >= 1) {
+      p.active = false;
+      p.mesh.visible = false;
+      return;
+    }
+    p.mesh.position.lerpVectors(p.from, new THREE.Vector3(0, 0, 0), p.t);
+    p.mesh.material.opacity = Math.sin(p.t * Math.PI);
+  });
+
+  camera.position.x += (pointer.x * 0.1 * distance - camera.position.x) * 0.03;
+  camera.position.y += ((ringTilt - pointer.y * 0.06) * distance - camera.position.y) * 0.03;
+  camera.lookAt(0, 0, 0);
+
   renderer.render(scene, camera);
-  requestAnimationFrame(tick);
 }
 
-tick();
+if (!prefersReducedMotion) tick();

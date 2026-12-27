@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="canonical" href="https://ctrlaltdev.me/matching-engine/">
 <title>Matching Engine — deterministic, durable, exact</title>
 <meta name="description" content="A price-time priority order book that matches deterministically, survives a crash with every acknowledged order intact, and publishes measured numbers rather than claimed ones." />
 <link rel="icon" href="data:," />
@@ -11,16 +12,23 @@
     --bg: #05070a;
     --bg-alt: #0a0e14;
     --panel: rgba(255,255,255,0.03);
-    --border: rgba(255,255,255,0.08);
+    --border: rgba(255,255,255,0.1);
+    --border-strong: rgba(255,255,255,0.2);
     --text: #e7ecf2;
-    --text-dim: #8b96a5;
+    --text-dim: #97a3b3;
     --accent: #3ddc97;
-    --accent-2: #4f8cff;
+    --accent-2: #6a9dff;
     --danger: #ff5d6c;
     --mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
   }
   *{ box-sizing: border-box; }
+  html{ scroll-behavior: smooth; scroll-padding-top: 56px; }
+  h1,h2,h3{ text-wrap: balance; }
+  p{ text-wrap: pretty; }
+  .nowrap{ white-space: nowrap; }
+  code{ font-family: var(--mono); font-size: 0.92em; color: #c7d3e0; }
+  :focus-visible{ outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
   html,body{ margin:0; padding:0; }
   body{
     background: var(--bg);
@@ -32,20 +40,15 @@
   a{ color: var(--accent-2); text-decoration: none; }
   a:hover{ text-decoration: underline; }
 
+  /* The order book turns at the foot of the hero, under the text, and scrolls away with it. */
   #hero-canvas{
-    position: fixed;
-    inset: 0;
-    z-index: 0;
+    position: absolute;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+    z-index: -1;
     display: block;
-  }
-
-  .scrim{
-    position: fixed;
-    inset: 0;
-    z-index: 1;
-    pointer-events: none;
-    background:
-      radial-gradient(ellipse 80% 50% at 50% 0%, rgba(5,7,10,0) 0%, rgba(5,7,10,0.32) 55%, rgba(5,7,10,1) 100%);
+    -webkit-mask-image: linear-gradient(#000 82%, transparent);
+    mask-image: linear-gradient(#000 82%, transparent);
   }
 
   header.nav{
@@ -55,9 +58,11 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 18px 28px;
-    backdrop-filter: blur(6px);
-    background: linear-gradient(to bottom, rgba(5,7,10,0.65), rgba(5,7,10,0));
+    height: 64px;
+    padding: 0 28px;
+    backdrop-filter: blur(12px);
+    background: rgba(5,7,10,0.86);
+    border-bottom: 1px solid var(--border);
   }
   .brand{
     display:flex; align-items:center; gap:10px;
@@ -66,16 +71,43 @@
   }
   .brand .dot{ width:8px; height:8px; border-radius:50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
   nav.links{ display:flex; gap:28px; font-size: 14px; color: var(--text-dim); }
-  nav.links a{ color: var(--text-dim); white-space: nowrap; }
+  nav.links a{ color: var(--text-dim); white-space: nowrap; padding: 8px 0; transition: color 0.15s ease; }
   nav.links a:hover{ color: var(--text); text-decoration:none; }
-  @media (max-width: 760px){
-    nav.links{ display:none; }
-    header.nav{ padding: 14px 18px; }
+  .menu-btn{
+    display: none;
+    min-height: 44px; padding: 0 14px;
+    font: 13px var(--sans); color: var(--text);
+    background: none; border: 1px solid var(--border-strong); border-radius: 8px; cursor: pointer;
+  }
+  .menu-btn:hover{ border-color: var(--accent); }
+  @media (max-width: 860px){
+    header.nav{ padding: 0 18px; gap: 10px; }
+    .brand{ margin-right: auto; }
+    .menu-btn{ display: block; }
+    nav.links{
+      display: none;
+      position: absolute; top: 100%; left: 0; right: 0;
+      flex-direction: column; gap: 0;
+      padding: 4px 18px 12px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border);
+    }
+    nav.links.open{ display: flex; }
+    nav.links a{ padding: 12px 0; font-size: 15px; border-top: 1px solid var(--border); }
+    nav.links a:first-child{ border-top: 0; }
+  }
+  @media (max-width: 350px){
+    header.nav{ padding: 0 14px; gap: 6px; }
+    .brand{ font-size: 14px; letter-spacing: 0; gap: 7px; }
+    .menu-btn, .nav-cta{ padding: 0 10px; font-size: 12.5px; }
   }
   .nav-cta{
     font-size: 13px;
-    padding: 8px 14px;
-    border: 1px solid var(--border);
+    display: inline-flex; align-items: center; min-height: 44px;
+    padding: 0 14px;
+    white-space: nowrap;
+    transition: border-color 0.15s ease;
+    border: 1px solid var(--border-strong);
     border-radius: 8px;
     color: var(--text) !important;
   }
@@ -84,17 +116,19 @@
   main{ position: relative; z-index: 2; }
 
   .hero{
-    min-height: 100vh;
+    --stage: clamp(190px, 26vw, 300px); /* room for the scene below the stats */
+    position: relative; z-index: 0;
+    max-width: none;
+    min-height: min(100svh, 980px);
     display:flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     text-align: center;
-    padding: 120px 24px 80px;
+    padding: 108px 24px var(--stage);
   }
   @media (max-width: 760px){
-    .hero{ padding: 96px 20px 60px; }
-    .stat-strip{ gap: 28px 40px; }
+    .hero{ padding: 96px 20px var(--stage); }
   }
   .kicker{
     font-family: var(--mono);
@@ -103,10 +137,11 @@
     text-transform: uppercase;
     color: var(--accent);
     margin-bottom: 18px;
-    opacity: 0.9;
+    text-wrap: balance;
   }
   h1.title{
-    font-size: clamp(32px, 6vw, 64px);
+    font-size: clamp(30px, 5.4vw, 60px);
+    line-height: 1.12;
     font-weight: 700;
     letter-spacing: -0.02em;
     max-width: 920px;
@@ -120,7 +155,8 @@
     font-size: clamp(15px, 2vw, 18.5px);
     color: var(--text-dim);
     max-width: 680px;
-    margin: 0 0 36px;
+    margin: 0 0 30px;
+    text-wrap: balance;
   }
   .cta-row{ display:flex; gap:16px; flex-wrap: wrap; justify-content:center; }
   .btn{
@@ -128,8 +164,8 @@
     font-size: 14px;
     padding: 13px 22px;
     border-radius: 10px;
-    border: 1px solid var(--border);
-    transition: all 0.15s ease;
+    border: 1px solid var(--border-strong);
+    transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
   }
   .btn-primary{
     background: var(--accent);
@@ -138,27 +174,31 @@
     font-weight: 600;
   }
   .btn-primary:hover{ box-shadow: 0 0 24px rgba(61,220,151,0.45); text-decoration:none; transform: translateY(-1px); }
-  .btn-ghost{ color: var(--text) !important; }
+  .btn:active{ transform: none; }
+  .btn-ghost{ color: var(--text) !important; background: rgba(5,7,10,0.7); }
   .btn-ghost:hover{ border-color: var(--text-dim); text-decoration:none; transform: translateY(-1px); }
 
   .stat-strip{
-    display:flex; gap: 48px; flex-wrap: wrap; justify-content:center;
-    margin-top: 64px;
+    display:flex; gap: 48px; justify-content:center;
+    margin-top: 44px;
     font-family: var(--mono);
   }
-  .stat-strip .stat{ text-align:center; min-width: 120px; }
+  @media (max-width: 760px){
+    .stat-strip{ display: grid; grid-template-columns: 1fr 1fr; gap: 24px 28px; margin-top: 36px; }
+  }
+  .stat-strip .stat{ text-align:center; min-width: 120px; max-width: 230px; text-wrap: balance; }
   .stat-strip .stat .num{ font-size: 22px; font-weight: 700; color: var(--text); }
   .stat-strip .stat .label{ font-size: 12px; color: var(--text-dim); margin-top: 4px; }
 
   section{
     max-width: 1080px;
     margin: 0 auto;
-    padding: 110px 24px;
+    padding: clamp(44px, 6vw, 72px) 24px;
   }
-  .section-head{ margin-bottom: 48px; text-align:center; }
+  .section-head{ margin-bottom: clamp(28px, 4vw, 40px); text-align:center; }
   .section-head .kicker{ margin-bottom: 10px; }
-  .section-head h2{ font-size: clamp(24px, 4vw, 34px); margin: 0 0 12px; letter-spacing: -0.01em; }
-  .section-head p{ color: var(--text-dim); max-width: 620px; margin: 0 auto; }
+  .section-head h2{ font-size: clamp(24px, 4vw, 34px); margin: 0 0 12px; letter-spacing: -0.01em; line-height: 1.2; }
+  .section-head p{ color: var(--text-dim); max-width: 680px; margin: 0 auto; text-wrap: balance; }
 
   .grid-4{ display:grid; grid-template-columns: repeat(4, 1fr); gap: 18px; }
   .grid-2{ display:grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
@@ -170,7 +210,10 @@
     border: 1px solid var(--border);
     border-radius: 14px;
     padding: 26px;
+    transition: border-color 0.2s ease;
   }
+  .card:hover{ border-color: rgba(61,220,151,0.4); }
+  @media (max-width: 560px){ .card{ padding: 20px; } }
   .card h3{ margin: 0 0 10px; font-size: 17px; }
   .card p{ margin:0; color: var(--text-dim); font-size: 14.5px; }
   .card .icon{
@@ -202,17 +245,40 @@
 
   table.spec{
     width:100%;
-    border-collapse: collapse;
+    border-collapse: separate; border-spacing: 0;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
     font-size: 14px;
     font-family: var(--mono);
   }
   table.spec th, table.spec td{
     text-align:left;
-    padding: 11px 14px;
+    padding: 13px 20px;
+    vertical-align: top;
     border-bottom: 1px solid var(--border);
   }
   table.spec th{ color: var(--text-dim); font-weight: 500; font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.04em; }
-  table.spec td:last-child, table.spec th:last-child{ color: var(--accent); text-align:right; }
+  table.spec tbody tr:last-child td{ border-bottom: 0; }
+  table.spec tbody tr:hover td{ background: rgba(255,255,255,0.025); }
+  table.spec.values td:last-child{ color: var(--accent); }
+  table.spec.values th:last-child, table.spec.values td:last-child{ text-align:right; }
+  /* Tables whose last column is a sentence read as prose: left-aligned, in the text face. */
+  table.spec.prose td:first-child{ white-space: nowrap; color: var(--text); }
+  table.spec.prose td:last-child{ font-family: var(--sans); font-size: 14.5px; color: var(--text-dim); }
+  @media (max-width: 760px){
+    table.spec.prose, table.spec.prose tbody, table.spec.prose tr, table.spec.prose td{ display: block; }
+    table.spec.prose thead{ display: none; }
+    table.spec.prose tr{ padding: 14px 18px; border-bottom: 1px solid var(--border); }
+    table.spec.prose tr:last-child{ border-bottom: 0; }
+    table.spec.prose td{ padding: 0; border: 0; overflow-wrap: anywhere; }
+    table.spec.prose td + td{ margin-top: 4px; }
+    table.spec.values th, table.spec.values td{ padding: 12px 14px; }
+  }
+  table.spec.env td:first-child code{ color: var(--accent); }
+
+  .note{ text-align: center; color: var(--text-dim); font-size: 14px; max-width: 760px; margin: 28px auto 0; text-wrap: balance; }
+  .note code{ overflow-wrap: anywhere; }
 
   pre.code{
     background: var(--bg-alt);
@@ -228,9 +294,10 @@
   pre.code .cmt{ color: var(--text-dim); }
   pre.code .str{ color: var(--accent); }
 
-  .bench-row{ display:flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 14px; }
+  .bench-row{ display:flex; justify-content: space-between; gap: 16px; padding: 10px 0; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 14px; }
   .bench-row:last-child{ border-bottom: none; }
-  .bench-row .v{ color: var(--accent-2); }
+  .bench-row .v{ color: #7fabff; white-space: nowrap; }
+  @media (max-width: 400px){ .bench-row{ font-size: 13px; gap: 10px; } }
 
   footer{
     position:relative; z-index:2;
@@ -242,16 +309,26 @@
   }
   footer a{ color: var(--text-dim); }
   footer a:hover{ color: var(--text); }
+  .adr-links{
+    display:flex; gap: 6px 28px; justify-content:center; flex-wrap:wrap;
+    max-width: 860px; margin: 0 auto 18px;
+    font-family:var(--mono); font-size:12.5px;
+  }
+  .adr-links a{ padding: 6px 0; }
+
+  @media (prefers-reduced-motion: reduce){
+    html{ scroll-behavior: auto; }
+    *{ transition: none !important; }
+    .btn:hover{ transform: none !important; }
+  }
 </style>
 </head>
 <body>
 
-<canvas id="hero-canvas"></canvas>
-<div class="scrim"></div>
-
 <header class="nav">
   <div class="brand"><span class="dot"></span> matching-engine</div>
-  <nav class="links">
+  <button class="menu-btn" id="menu-btn" type="button" aria-expanded="false" aria-controls="links">Menu</button>
+  <nav class="links" id="links" aria-label="Main navigation">
     <a href="#architecture">Architecture</a>
     <a href="#orderbook">Order book</a>
     <a href="#benchmarks">Benchmarks</a>
@@ -264,7 +341,8 @@
 
 <main>
   <section class="hero">
-    <div class="kicker">price-time priority · python 3.12+ · mypy --strict</div>
+    <canvas id="hero-canvas" aria-hidden="true"></canvas>
+    <div class="kicker">price-time priority · <span class="nowrap">python 3.12+</span> · <span class="nowrap">mypy --strict</span></div>
     <h1 class="title">A matching engine that tells you<br/>what it actually did.</h1>
     <p class="subtitle">
       Deterministic down to queue position. Durable through a process killed mid-write.
@@ -339,7 +417,7 @@
       <h2>Price levels in a SortedList, orders in a linked list</h2>
       <p>Bid keys are negated prices, so on both sides <code>keys[0]</code> is the best level and "crosses the limit" is one comparison.</p>
     </div>
-    <table class="spec">
+    <table class="spec values">
       <thead><tr><th>Operation</th><th>Complexity</th></tr></thead>
       <tbody>
         <tr><td>Add at an existing price level</td><td>O(1)</td></tr>
@@ -360,7 +438,7 @@
       <h2>Every command produces an ordered event list</h2>
       <p><code>order_accepted</code>, <code>trade</code>, <code>order_cancelled</code> (reason <code>user</code>, <code>unfilled</code> or <code>self_trade</code>), <code>order_replaced</code>, <code>order_triggered</code>, <code>order_rejected</code> — each carrying the command's <code>seq</code> and <code>ts</code>.</p>
     </div>
-    <table class="spec">
+    <table class="spec prose">
       <thead><tr><th>Feature</th><th>Behaviour</th></tr></thead>
       <tbody>
         <tr><td>Limit</td><td>Matches at the resting price; the remainder rests if GTC</td></tr>
@@ -405,7 +483,7 @@
     <div class="section-head">
       <div class="kicker">tested the way it can fail</div>
       <h2>Not just unit tests</h2>
-      <p><code>make check</code> runs ruff, ruff format --check, mypy --strict and pytest together.</p>
+      <p><code>make check</code> runs ruff, <span class="nowrap">ruff format --check</span>, mypy --strict and pytest together.</p>
     </div>
     <div class="grid-2">
       <div class="card">
@@ -437,7 +515,7 @@ curl -s localhost:8000/markets/BTC-USDT/orders -H 'content-type: application/jso
 
 curl -s localhost:8000/markets/BTC-USDT/depth        <span class="cmt"># L2</span>
 <span class="cmt"># live feed: ws://localhost:8000/markets/BTC-USDT/ws</span></pre>
-    <p style="text-align:center; color:var(--text-dim); font-size:14px; margin-top:28px;">
+    <p class="note">
       Or with Docker: <code>docker compose up --build</code>. State lives in the <code>engine-data</code> volume. To inspect a market's files after a crash without changing them: <code>uv run matching-engine verify data/BTC-USDT</code>.
     </p>
   </section>
@@ -448,7 +526,7 @@ curl -s localhost:8000/markets/BTC-USDT/depth        <span class="cmt"># L2</spa
       <h2>Environment variables</h2>
       <p>Every knob that changes durability, throughput or memory behaviour, with its default.</p>
     </div>
-    <table class="spec">
+    <table class="spec prose env">
       <thead><tr><th>Variable</th><th>Default</th><th>Meaning</th></tr></thead>
       <tbody>
         <tr><td><code>ME_DATA_DIR</code></td><td>data</td><td>One subdirectory per market: wal/, snapshots/</td></tr>
@@ -487,7 +565,7 @@ curl -s localhost:8000/markets/BTC-USDT/depth        <span class="cmt"># L2</spa
         <p>Acknowledge once a follower has the WAL record; hold funds before sequencing and settle on trade events.</p>
       </div>
     </div>
-    <p style="text-align:center; color:var(--text-dim); font-size:13.5px; margin-top:28px;">
+    <p class="note">
       Known today: no auth, risk checks or balances — the <code>account</code> field is trusted as sent. See
       <a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/SECURITY.md" target="_blank" rel="noopener">SECURITY.md</a>.
     </p>
@@ -495,7 +573,7 @@ curl -s localhost:8000/markets/BTC-USDT/depth        <span class="cmt"># L2</spa
 </main>
 
 <footer>
-  <div style="display:flex; gap:28px; justify-content:center; flex-wrap:wrap; margin-bottom:18px; font-family:var(--mono); font-size:12.5px;">
+  <div class="adr-links">
     <a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/docs/adr/0001-single-threaded-engine-per-market.md" target="_blank" rel="noopener">ADR 1 · one engine per market</a>
     <a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/docs/adr/0002-wal-format-and-fsync-policy.md" target="_blank" rel="noopener">ADR 2 · WAL &amp; fsync</a>
     <a href="https://github.com/CtrlAltDevelop/matching-engine/blob/main/docs/adr/0003-integer-ticks-and-lots.md" target="_blank" rel="noopener">ADR 3 · integer ticks</a>
@@ -507,6 +585,19 @@ curl -s localhost:8000/markets/BTC-USDT/depth        <span class="cmt"># L2</spa
   <a href="https://github.com/CtrlAltDevelop/matching-engine" target="_blank" rel="noopener">github.com/CtrlAltDevelop/matching-engine</a>
 </footer>
 
+<script>
+  // Phone menu: closes on a link, on Escape and on the button itself.
+  const links = document.getElementById("links"), menuBtn = document.getElementById("menu-btn");
+  function setMenu(open){
+    links.classList.toggle("open", open);
+    menuBtn.setAttribute("aria-expanded", String(open));
+  }
+  menuBtn.addEventListener("click", () => setMenu(!links.classList.contains("open")));
+  links.addEventListener("click", (e) => { if (e.target.closest("a")) setMenu(false); });
+  addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && links.classList.contains("open")) { setMenu(false); menuBtn.focus(); }
+  });
+</script>
 <script type="importmap">
 {
   "imports": {

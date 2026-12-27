@@ -10,7 +10,7 @@ anyio==4.16.0
     #   starlette
 click==8.5.1
     # via uvicorn
-fastapi==0.168.1
+fastapi==0.168.3
     # via matching-engine
 h11==0.16.0
     # via uvicorn
@@ -20,7 +20,7 @@ idna==3.22
     # via anyio
 msgspec==0.23.0
     # via matching-engine
-opentelemetry-api==1.46.1
+opentelemetry-api==1.46.2
     # via fastapi
 pydantic==2.14.4
     # via fastapi
@@ -28,7 +28,7 @@ pydantic-core==2.50.5
     # via pydantic
 sortedcontainers==2.4.0
     # via matching-engine
-starlette==1.10.0
+starlette==1.11.1
     # via fastapi
 typing-extensions==4.16.0
     # via
@@ -43,7 +43,7 @@ typing-inspection==0.4.5
     # via
     #   fastapi
     #   pydantic
-uvicorn==0.57.0
+uvicorn==0.58.0
     # via matching-engine
 websockets==17.4
     # via matching-engine

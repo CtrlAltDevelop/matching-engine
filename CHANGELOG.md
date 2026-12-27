@@ -8,6 +8,8 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-27
+
 - Search engines: canonical URL on the published web page.
 - Web page: clearer layout on phones and desktop, and the 3D scene no longer runs behind the text.
 

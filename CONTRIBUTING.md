@@ -7,7 +7,8 @@ uv sync --all-extras      # or: make install
 make check                # ruff, ruff format --check, mypy --strict, pytest
 ```
 
-Python 3.12 or newer. CI runs on 3.15.3.
+Python 3.12 or newer. CI runs the tests on 3.15.3, on pull requests to
+`main`.
 
 ## Rules of the house
 
@@ -35,6 +36,12 @@ Python 3.12 or newer. CI runs on 3.15.3.
 [Conventional Commits](https://www.conventionalcommits.org/), short and in the
 imperative: `fix: reject a post-only order that would cross`. One coherent
 change per commit, each one passing `make check`.
+
+## Releasing
+
+Publishing a GitHub release deploys to PyPI, then updates the web page. Its tag
+(`v` and the version in `pyproject.toml`) must be on `main`, or the workflow
+stops before building. Pushing a tag alone deploys nothing.
 
 ## Architecture decisions
 

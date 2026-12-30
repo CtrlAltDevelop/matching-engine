@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 from test_gateway import order, settings
 
-from matching_engine.gateway import Settings, create_app
+from matching_engine.gateway import Settings, create_app, orders
 from matching_engine.gateway.limits import RateLimiter
 from matching_engine.gateway.schemas import DAY_NS
 
@@ -150,6 +150,16 @@ def test_a_stop_can_be_amended(client: TestClient) -> None:
     assert (other["status"], reject(other)) == ("rejected", "not_order_owner")
 
 
+def test_a_stop_amend_that_changes_nothing_is_refused(client: TestClient) -> None:
+    oid = order(client, side="buy", type="market", quantity="1", stop_price="110").json()[
+        "order_id"
+    ]
+
+    for body in ({}, {"price": None}):
+        reply = client.patch(f"/markets/BTC-USDT/stops/{oid}", params={"account": 1}, json=body)
+        assert reply.status_code == 422
+
+
 def test_a_post_only_amend(client: TestClient) -> None:
     order(client, account=2, side="sell", price="100", quantity="1")
     oid = order(client, side="buy", price="90", quantity="1").json()["order_id"]
@@ -184,6 +194,18 @@ def test_an_account_over_its_rate_is_told_when_to_come_back(tmp_path: Path) -> N
         assert c.delete(f"{ORDERS}/{oid}", params={"account": 1}).status_code == 200, (
             "a cancel is always let through"
         )
+
+
+def test_a_batch_turned_away_costs_no_account_its_rate(tmp_path: Path) -> None:
+    new = {"side": "buy", "price": "1", "quantity": "1"}
+    with TestClient(create_app(settings(tmp_path, rate_limit=2))) as c:
+        flood = {"orders": [{"account": 2, **new}] * 50}  # passes, then owes 25 seconds
+        assert c.post("/markets/BTC-USDT/batch/orders", json=flood).status_code == 200
+        for _ in range(3):
+            batch = {"orders": [{"account": a, **new} for a in (1, 2)]}
+            assert c.post("/markets/BTC-USDT/batch/orders", json=batch).status_code == 429
+
+        assert [order(c, account=1, **new).status_code for _ in range(2)] == [200, 200]
 
 
 def test_the_rate_limiter_pays_back_over_time() -> None:
@@ -276,6 +298,23 @@ def test_a_bad_message_is_answered_and_the_socket_stays(
 
     assert (reply["status"], reply["id"]) == (status, echoed)
     assert reply["error"]
+
+
+def test_a_fault_is_answered_and_the_socket_stays(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken(*_: object) -> None:
+        raise RuntimeError("secret detail")
+
+    with client.websocket_connect(WS) as ws:
+        with monkeypatch.context() as patched:
+            patched.setattr(orders, "cancel", broken)
+            ws.send_json({"op": "cancel", "id": 5, "order_id": 1, "account": 1})
+            reply = ws.receive_json()
+        ws.send_json({"op": "place", "id": 6, "order": NEW})
+        assert ws.receive_json()["status"] == 200
+
+    assert reply == {"id": 5, "status": 500, "error": "internal error"}
 
 
 def test_the_order_socket_refuses_binary_and_unknown_markets(client: TestClient) -> None:

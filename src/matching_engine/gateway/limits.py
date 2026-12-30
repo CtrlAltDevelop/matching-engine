@@ -59,6 +59,11 @@ class RateLimiter:
             self._sweep_at = max(10_000, 2 * len(self._busy_until))
         return 0
 
+    def refund(self, account: int, commands: int) -> None:
+        """Take back what a :meth:`wait` that answered 0 just counted."""
+        if account in self._busy_until:
+            self._busy_until[account] -= commands * self._interval
+
 
 def market_limits(settings: Settings) -> dict[str, Limits]:
     """Limits for every configured market; a limit that cannot apply is a startup error."""

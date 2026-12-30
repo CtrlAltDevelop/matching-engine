@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from typing import Annotated, Any, Literal
 
 import msgspec
@@ -21,6 +22,8 @@ from matching_engine.gateway import orders
 from matching_engine.gateway.deps import socket_market
 from matching_engine.gateway.schemas import OrderRequest, ReplaceRequest
 from matching_engine.gateway.worker import MarketWorker
+
+log = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -107,6 +110,9 @@ async def _handle(worker: MarketWorker, text: str) -> dict[str, Any]:
             result = await orders.amend(worker, message.order_id, message.account, message)
     except HTTPException as exc:
         return {"id": message.id, "status": exc.status_code, "error": exc.detail}
+    except Exception:  # REST answers 500; without a reply the client would wait for ever
+        log.exception("order socket: %s failed", message.op)
+        return {"id": message.id, "status": 500, "error": "internal error"}
     return {"id": message.id, "status": 200, "result": result.model_dump(mode="json")}
 
 

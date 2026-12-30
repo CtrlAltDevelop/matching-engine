@@ -7,8 +7,8 @@ uv sync --all-extras      # or: make install
 make check                # ruff, ruff format --check, mypy --strict, pytest
 ```
 
-Python 3.12 or newer. CI runs the tests on 3.15.3, on pull requests to `develop`
-and `main`.
+Python 3.12 or newer. CI runs the tests on 3.15.3, on pull requests to
+`main`.
 
 ## Rules of the house
 

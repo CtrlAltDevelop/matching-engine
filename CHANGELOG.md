@@ -8,6 +8,8 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-30
+
 ### Added
 
 Orders:
@@ -66,15 +68,19 @@ Running it:
 - Slower: encoding a log record by about 5% (0.03 µs), and a snapshot full of client
   order ids by about 10%.
 
-### Compatibility
+### Upgrade notes
 
-- Logs and snapshots from 0.3 and 0.4 load and replay identically. 0.4 cannot read a
-  log that uses the new commands or options (record kind 10); one that uses none of
-  them stays readable.
-- The admin route logs mode changes as kind 10, so 0.4 cannot read a log once the
-  mode has been changed.
-- Code that calls `MatchingEngine` directly keeps the old behaviour when an auction
-  closes unless it passes `SetMode(hold_stops=True)`.
+- **Rolling back to 0.4 fails once the log holds a mode change made with this
+  release, or any new command or option.** They are WAL record kind 10, which 0.4
+  refuses to start on. Copy the data directory before upgrading if you may need to
+  go back. A log that uses none of them stays readable by 0.4.
+- **Code that calls `MatchingEngine` directly must pass `SetMode(hold_stops=True)`
+  to get the auction fix above.** Without it an auction that closes still fires its
+  stops, so that logs from earlier releases replay as they ran. The gateway always
+  passes it.
+- Logs and snapshots from 0.3 and 0.4 load and replay identically.
+- Each market directory now holds a `lock` file, and a second gateway on the same
+  data directory refuses to start.
 
 ## [0.4.1] — 2026-12-27
 
@@ -257,7 +263,10 @@ Running it:
 - Golden, property-based, replay, crash (killed subprocess) and gateway tests;
   engine, recovery and end-to-end benchmarks.
 
-[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.2.1...v0.2.2

@@ -8,29 +8,32 @@ import sys
 from pathlib import Path
 
 import pytest
+from crash_writer import FLOWS
 
 from matching_engine.engine import MatchingEngine
 from matching_engine.journal import Journal
 from matching_engine.sequencer import Sequencer
-from matching_engine.workload import order_flow
 
 WRITER = Path(__file__).with_name("crash_writer.py")
 SEED = 1234
 
 
-def replay_in_memory(count: int) -> MatchingEngine:
+def replay_in_memory(flow: str, count: int) -> MatchingEngine:
     engine = MatchingEngine()
     sequencer = Sequencer(clock=itertools.count(1).__next__)
-    for command in order_flow(SEED, count=count):
+    for command in FLOWS[flow](SEED, count=count):
         engine.process(sequencer.stamp(command))
     return engine
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("flow", FLOWS)
 @pytest.mark.parametrize("kill_after", [1_000, 5_000])
-def test_a_killed_writer_loses_nothing_it_acknowledged(tmp_path: Path, kill_after: int) -> None:
+def test_a_killed_writer_loses_nothing_it_acknowledged(
+    tmp_path: Path, kill_after: int, flow: str
+) -> None:
     child = subprocess.Popen(
-        [sys.executable, str(WRITER), str(tmp_path), str(SEED)],
+        [sys.executable, str(WRITER), str(tmp_path), str(SEED), flow],
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -51,4 +54,4 @@ def test_a_killed_writer_loses_nothing_it_acknowledged(tmp_path: Path, kill_afte
     # Records written after the last ack may or may not have survived; every
     # acknowledged one must have, and whatever did survive must replay exactly.
     assert report.last_seq >= acked
-    assert engine.state_hash() == replay_in_memory(report.last_seq).state_hash()
+    assert engine.state_hash() == replay_in_memory(flow, report.last_seq).state_hash()

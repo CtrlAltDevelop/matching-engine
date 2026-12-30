@@ -1,17 +1,9 @@
-# Builds landing/ on pull requests and publishes main to GitHub Pages.
+# Publishes landing/ to GitHub Pages. release.yml starts it on main after a release: the
+# github-pages environment only accepts main, and a release runs on its tag.
 name: Pages
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - 'landing/**'
-      - '.github/workflows/pages.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'landing/**'
-      - '.github/workflows/pages.yml'
+  workflow_dispatch:
 
 concurrency:
   group: pages
@@ -34,7 +26,6 @@ jobs:
           path: landing
 
   deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10

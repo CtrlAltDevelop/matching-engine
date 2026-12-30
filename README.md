@@ -6,7 +6,7 @@
   </a>
 </p>
 
-[![CI](https://github.com/CtrlAltDevelop/matching-engine/actions/workflows/ci.yml/badge.svg?branch=main "Tests on main")](https://github.com/CtrlAltDevelop/matching-engine/actions/workflows/ci.yml?query=branch%3Amain)
+[![CI](https://github.com/CtrlAltDevelop/matching-engine/actions/workflows/ci.yml/badge.svg?branch=develop&event=pull_request "Tests on the pull requests from develop to main")](https://github.com/CtrlAltDevelop/matching-engine/actions/workflows/ci.yml?query=branch%3Adevelop+event%3Apull_request)
 [![PyPI](https://img.shields.io/pypi/v/matching-engine "Latest version on PyPI")](https://pypi.org/project/matching-engine/)
 [![downloads](https://img.shields.io/pypi/dm/matching-engine)](https://pypistats.org/packages/matching-engine)
 [![Release](https://img.shields.io/github/v/release/CtrlAltDevelop/matching-engine "Latest GitHub release")](https://github.com/CtrlAltDevelop/matching-engine/releases)

@@ -8,6 +8,19 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+### Fixed
+
+- A batch refused with 429 no longer uses up the rate of the accounts in it that were
+  within their limit.
+- The order-entry WebSocket answers a command that fails unexpectedly with status 500;
+  it used to leave the client without a reply.
+- A mass cancel with `min_price` above `max_price`, and a stop amend whose fields are
+  all null, are a 422 instead of a success that changed nothing.
+
+### Changed
+
+- The web page covers the order types, market controls, feeds and settings added since 0.4.
+
 ## [0.5.1] — 2026-12-30
 
 - Releasing: PyPI and the web page are deployed only by publishing a GitHub release of a

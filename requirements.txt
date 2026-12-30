@@ -10,7 +10,7 @@ anyio==4.16.0
     #   starlette
 click==8.5.1
     # via uvicorn
-fastapi==0.168.3
+fastapi==0.168.5
     # via matching-engine
 h11==0.16.0
     # via uvicorn
@@ -28,7 +28,7 @@ pydantic-core==2.50.5
     # via pydantic
 sortedcontainers==2.4.0
     # via matching-engine
-starlette==1.11.1
+starlette==1.11.2
     # via fastapi
 typing-extensions==4.16.0
     # via

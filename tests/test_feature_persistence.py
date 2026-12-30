@@ -91,9 +91,10 @@ def test_every_command_survives_the_log(tmp_path: Path) -> None:
     assert reader.torn is None
 
 
-def test_a_record_from_a_newer_release_is_refused_by_name(tmp_path: Path) -> None:
+@pytest.mark.parametrize("offset", [8, 41, 42, 43])  # the kind, side, order type and tif/stp codes
+def test_a_record_from_a_newer_release_is_refused_by_name(tmp_path: Path, offset: int) -> None:
     record = bytearray(encode(SequencedCommand(1, 1, NewOrder(1, 1, Side.BUY, 1, 1))))
-    record[8] = 200  # the record kind
+    record[offset] = 200
     write(tmp_path / "a.wal", [])
     crc = zlib.crc32(record[8:], zlib.crc32(record[:4])).to_bytes(4, "little")
     with (tmp_path / "a.wal").open("ab") as f:

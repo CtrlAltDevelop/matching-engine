@@ -7,6 +7,8 @@ order is matched. Market orders carry no price, so only their size is checked.
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -31,6 +33,31 @@ class Limits:
             return
         if abs(price - reference) * 100 > self.band_pct * reference:
             raise ValueError(f"price is more than {self.band_pct}% from the reference price")
+
+
+class RateLimiter:
+    """At most ``rate`` commands a second per account, in bursts of up to ``rate``."""
+
+    def __init__(self, rate: int, clock: Callable[[], float] = time.monotonic) -> None:
+        self._interval = 1 / rate
+        self._clock = clock
+        # account -> when its last command is paid off; absent once that has passed
+        self._busy_until: dict[int, float] = {}
+        self._sweep_at = 10_000
+
+    def wait(self, account: int, commands: int) -> float:
+        """Seconds until ``commands`` more are allowed; 0 counts them and lets them through."""
+        now = self._clock()
+        busy = max(self._busy_until.get(account, now), now)
+        after = busy + commands * self._interval
+        # A batch larger than a whole second's worth passes when nothing is owed.
+        if busy > now and after - now > 1:
+            return min(busy - now, after - now - 1)
+        self._busy_until[account] = after
+        if len(self._busy_until) > self._sweep_at:
+            self._busy_until = {a: t for a, t in self._busy_until.items() if t > now}
+            self._sweep_at = max(10_000, 2 * len(self._busy_until))
+        return 0
 
 
 def market_limits(settings: Settings) -> dict[str, Limits]:

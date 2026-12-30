@@ -2,31 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Context, Decimal
 from pathlib import Path as FilePath
 from typing import Annotated
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response, WebSocket, status
 
 from matching_engine import __version__
+from matching_engine.auction import clearing
 from matching_engine.domain import Side
-from matching_engine.gateway import accounts, admin, metrics, orders
+from matching_engine.gateway import accounts, admin, metrics, orders, session
 from matching_engine.gateway.config import Settings
 from matching_engine.gateway.deps import Symbol, market_or_404, socket_market, stream
 from matching_engine.gateway.history import MINUTE_NS, MINUTES_KEPT, TradeHistory
-from matching_engine.gateway.limits import market_limits
+from matching_engine.gateway.limits import Limits, market_limits
 from matching_engine.gateway.marketdata import MarketDataHub
 from matching_engine.gateway.schemas import (
     INTERVAL_MINUTES,
+    AuctionResponse,
     BookOrder,
     BookResponse,
     CandlesResponse,
     CandleView,
     DepthResponse,
+    EstimateResponse,
     Interval,
     MarketInfo,
     PublicTrade,
@@ -36,6 +40,7 @@ from matching_engine.gateway.schemas import (
 )
 from matching_engine.gateway.worker import MarketWorker
 from matching_engine.journal import Journal, read_history
+from matching_engine.market import MarketSpec
 from matching_engine.snapshot import SnapshotError
 from matching_engine.wal import WalCorruptionError
 
@@ -55,8 +60,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
-            for worker in workers.values():
-                await worker.stop()
+            await stop_markets(workers)
 
     app = FastAPI(
         title="Matching Engine Gateway",
@@ -66,44 +70,75 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.include_router(router)
     app.include_router(orders.router)
+    app.include_router(session.router)
     if settings.account_api:
         app.include_router(accounts.router)
     if settings.admin_token:
         app.state.admin_token = settings.admin_token
         app.include_router(admin.router)
+        app.include_router(admin.sockets)
     return app
 
 
+async def stop_markets(workers: dict[str, MarketWorker]) -> None:
+    """Stop every market, even if one of them fails to: each has its own log to finish."""
+    results = await asyncio.gather(*(w.stop() for w in workers.values()), return_exceptions=True)
+    for symbol, result in zip(workers, results, strict=True):
+        if isinstance(result, BaseException):
+            log.error("market %s did not stop cleanly: %r", symbol, result)
+    failures = [r for r in results if isinstance(r, BaseException)]
+    if failures:
+        raise failures[0]
+
+
 def open_markets(settings: Settings) -> dict[str, MarketWorker]:
-    """Recover every configured market from its own directory."""
-    workers = {}
+    """Recover every configured market from its own directory, or none of them."""
     limits = market_limits(settings)  # before any market is opened, so a bad limit is clean
-    for spec in settings.markets:
-        journal = Journal(
+    journals = {
+        spec.symbol: Journal(
             settings.data_dir / spec.symbol,
             fsync=settings.fsync,
             # as far back as the candles go, or there is nothing to rebuild them from
             history_seconds=MINUTES_KEPT * 60 if settings.rebuild_history else 0,
+            archive=settings.archive_dir / spec.symbol if settings.archive_dir else None,
         )
-        engine, report = journal.recover()
-        hub = MarketDataHub(
-            spec, depth_levels=settings.depth_levels, subscriber_queue=settings.subscriber_queue
-        )
-        worker = workers[spec.symbol] = MarketWorker(
-            spec,
-            journal,
-            engine,
-            report,
-            hub,
-            batch_max=settings.batch_max,
-            queue_max=settings.queue_max,
-            snapshot_every=settings.snapshot_every,
-            track_closed=settings.account_api,
-            limits=limits[spec.symbol],
-        )
-        if settings.rebuild_history:
-            rebuild_history(worker.history, journal.root)
-    return workers
+        for spec in settings.markets
+    }
+    try:
+        return {
+            spec.symbol: _open_market(settings, spec, journals[spec.symbol], limits[spec.symbol])
+            for spec in settings.markets
+        }
+    except BaseException:
+        for journal in journals.values():
+            journal.unlock()
+        raise
+
+
+def _open_market(
+    settings: Settings, spec: MarketSpec, journal: Journal, limits: Limits
+) -> MarketWorker:
+    journal.lock()
+    engine, report = journal.recover()
+    hub = MarketDataHub(
+        spec, depth_levels=settings.depth_levels, subscriber_queue=settings.subscriber_queue
+    )
+    worker = MarketWorker(
+        spec,
+        journal,
+        engine,
+        report,
+        hub,
+        batch_max=settings.batch_max,
+        queue_max=settings.queue_max,
+        snapshot_every=settings.snapshot_every,
+        track_closed=settings.account_api,
+        limits=limits,
+        rate_limit=settings.rate_limit,
+    )
+    if settings.rebuild_history:
+        rebuild_history(worker.history, journal.root)
+    return worker
 
 
 def rebuild_history(history: TradeHistory, root: FilePath) -> None:
@@ -157,10 +192,71 @@ async def list_markets(request: Request) -> list[MarketInfo]:
 
 @router.get("/markets/{symbol}/depth")
 async def depth(
-    request: Request, symbol: Symbol, levels: Annotated[int, Query(ge=1, le=1_000)] = 20
+    request: Request,
+    symbol: Symbol,
+    levels: Annotated[int, Query(ge=1, le=1_000)] = 20,
+    group: Annotated[Decimal | None, Query(description="Price step to group levels by")] = None,
 ) -> DepthResponse:
     worker = market_or_404(request, symbol)
-    return render_depth(worker.spec, worker.engine.last_seq, worker.engine.book.depth(levels))
+    book = worker.engine.book
+    try:
+        step = 1 if group is None else worker.spec.to_ticks(group)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    view = book.depth(levels) if step == 1 else book.grouped_depth(step, levels)
+    return render_depth(worker.spec, worker.engine.last_seq, view)
+
+
+@router.get("/markets/{symbol}/auction")
+async def auction(request: Request, symbol: Symbol) -> AuctionResponse:
+    worker = market_or_404(request, symbol)
+    spec, engine = worker.spec, worker.engine
+    found = clearing(engine.book, engine.last_trade_price) if engine.book.crossed() else None
+    left = found.imbalance if found else 0
+    return AuctionResponse(
+        symbol=spec.symbol,
+        seq=engine.last_seq,
+        mode=engine.mode,
+        reopens_at=(engine.controls.reopen_at or None) if engine.controls else None,
+        indicative_price=spec.price(found.price) if found else None,
+        indicative_volume=spec.qty(found.volume if found else 0),
+        imbalance_side=None if not left else Side.BUY if left > 0 else Side.SELL,
+        imbalance=spec.qty(abs(left)),
+    )
+
+
+_AVERAGE = Context(prec=28, rounding=ROUND_HALF_EVEN)
+
+
+@router.get("/markets/{symbol}/estimate")
+async def estimate(
+    request: Request, symbol: Symbol, side: Side, quantity: Decimal
+) -> EstimateResponse:
+    """Price a market order of this size against the visible book, without placing it."""
+    worker = market_or_404(request, symbol)
+    spec, engine = worker.spec, worker.engine
+    try:
+        wanted = spec.to_lots(quantity)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    left, value, worst = wanted, 0, 0
+    for level in engine.book.opposite(side):
+        take = min(left, level.qty)
+        left, value, worst = left - take, value + take * level.price, level.price
+        if not left:
+            break
+    filled = wanted - left
+    average = _AVERAGE.divide(value * spec.tick_size, Decimal(filled)) if filled else None
+    return EstimateResponse(
+        symbol=spec.symbol,
+        seq=engine.last_seq,
+        side=side,
+        filled_quantity=spec.qty(filled),
+        complete=not left,
+        average_price=None if average is None else f"{average:f}",
+        worst_price=spec.price(worst) if filled else None,
+        notional=f"{value * spec.tick_size * spec.lot_size:f}",
+    )
 
 
 @router.get("/markets/{symbol}/book")
@@ -182,9 +278,16 @@ async def book(
 
 @router.get("/markets/{symbol}/trades")
 async def trades(
-    request: Request, symbol: Symbol, limit: Annotated[int, Query(ge=1, le=1_000)] = 100
+    request: Request,
+    symbol: Symbol,
+    limit: Annotated[int, Query(ge=1, le=1_000)] = 100,
+    after: Annotated[int | None, Query(ge=0)] = None,
+    before: Annotated[int | None, Query(ge=1)] = None,
 ) -> TradesResponse:
-    """The newest trades since the gateway started, oldest first."""
+    """The newest trades since the gateway started, oldest first.
+
+    ``after`` and ``before`` (trade ids, excluded) page through the ones kept.
+    """
     worker = market_or_404(request, symbol)
     spec = worker.spec
     return TradesResponse(
@@ -198,7 +301,7 @@ async def trades(
                 qty=spec.qty(t.qty),
                 taker_side=t.taker_side,
             )
-            for t in worker.history.recent(limit)
+            for t in worker.history.recent(limit, after, before)
         ],
     )
 
@@ -239,8 +342,14 @@ async def candles(
     symbol: Symbol,
     interval: Interval = "1m",
     limit: Annotated[int, Query(ge=1, le=1_000)] = 100,
+    start: Annotated[int, Query(ge=0)] = 0,
+    end: Annotated[int | None, Query(ge=1)] = None,
 ) -> CandlesResponse:
-    """OHLCV since the gateway started, oldest first. Empty intervals are left out."""
+    """OHLCV since the gateway started, oldest first. Empty intervals are left out.
+
+    ``start`` (included) and ``end`` (excluded) bound the candles' start times, in
+    nanoseconds; if more than ``limit`` match, the newest are returned.
+    """
     worker = market_or_404(request, symbol)
     spec = worker.spec
     return CandlesResponse(
@@ -256,7 +365,9 @@ async def candles(
                 volume=spec.qty(c.volume),
                 trades=c.trades,
             )
-            for c in worker.history.candles(INTERVAL_MINUTES[interval] * MINUTE_NS, limit)
+            for c in worker.history.candles(
+                INTERVAL_MINUTES[interval] * MINUTE_NS, limit, start, end
+            )
         ],
     )
 
@@ -267,6 +378,7 @@ async def feed(ws: WebSocket, symbol: str, feed: str = "depth") -> None:
 
     ``?feed=incremental`` sends changed levels only, numbered by ``feed_seq``.
     ``?feed=orders`` (L3) sends every order, then each change to one.
+    ``?feed=trades`` sends trades only, ``?feed=bbo`` the best bid and ask only.
     """
     worker = await socket_market(ws, symbol)
     if worker is None:
@@ -276,6 +388,8 @@ async def feed(ws: WebSocket, symbol: str, feed: str = "depth") -> None:
         "depth": hub.subscribe,
         "incremental": hub.subscribe_incremental,
         "orders": hub.subscribe_l3,
+        "trades": hub.subscribe_trades,
+        "bbo": hub.subscribe_bbo,
     }.get(feed)
     if subscribe is None:
         await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="unknown feed")

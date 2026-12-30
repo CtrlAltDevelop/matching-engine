@@ -125,15 +125,46 @@ class TradeHistory:
             total = minute if total is None else minute.add(total)
         return total
 
-    def recent(self, limit: int) -> list[Trade]:
-        """Up to ``limit`` newest trades, oldest first."""
-        return list(itertools.islice(reversed(self._trades), limit))[::-1]
+    def recent(
+        self, limit: int, after: int | None = None, before: int | None = None
+    ) -> list[Trade]:
+        """Up to ``limit`` trades, oldest first: the newest, or those next to a trade id.
 
-    def candles(self, width_ns: int, limit: int) -> list[Candle]:
-        """Up to ``limit`` newest candles of ``width_ns`` (a multiple of a minute)."""
+        ``after`` pages forwards from an id, ``before`` backwards. Both exclude it.
+        """
+        if not self._trades:
+            return []
+        first, size = self._trades[0].trade_id, len(self._trades)  # ids have no gaps
+        start = 0 if after is None else min(size, max(0, after + 1 - first))
+        stop = size if before is None else min(size, max(0, before - first))
+        if after is None:
+            start = max(start, stop - limit)
+        return list(itertools.islice(self._trades, start, max(start, min(stop, start + limit))))
+
+    def fills_of(self, account: int, limit: int, after: int) -> list[Trade]:
+        """The account's newest fills among the trades kept, oldest first."""
+        mine: list[Trade] = []
+        for t in reversed(self._trades):
+            if t.trade_id <= after or len(mine) == limit:
+                break
+            if account in (t.maker_account, t.taker_account):
+                mine.append(t)
+        return mine[::-1]
+
+    def candles(
+        self, width_ns: int, limit: int, since: int = 0, until: int | None = None
+    ) -> list[Candle]:
+        """Up to ``limit`` newest candles of ``width_ns`` (a multiple of a minute).
+
+        Only those that start at or after ``since`` and before ``until``.
+        """
         out: list[Candle] = []  # newest first: stop as soon as ``limit`` are complete
         for minute in reversed(self._minutes):
             start = minute.start - minute.start % width_ns
+            if until is not None and start >= until:
+                continue
+            if start < since:
+                break
             earlier = msgspec.structs.replace(minute, start=start)
             if out and out[-1].start == start:
                 out[-1] = earlier.add(out[-1])

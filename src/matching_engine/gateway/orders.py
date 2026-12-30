@@ -8,7 +8,8 @@ and none are sequenced.
 
 from __future__ import annotations
 
-from typing import Annotated
+import math
+from typing import Annotated, Literal
 
 import msgspec
 from fastapi import APIRouter, HTTPException, Path, Query, Request, status
@@ -16,27 +17,38 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, status
 from matching_engine.domain import (
     MAX_CLIENT_ORDER_ID,
     MAX_INT64,
+    AmendStop,
     CancelOrder,
     NewOrder,
+    ReduceOrder,
     ReplaceOrder,
     SequencedCommand,
 )
 from matching_engine.events import (
     Event,
     OrderCancelled,
+    OrderReduced,
     OrderRejected,
     OrderReplaced,
     RejectReason,
+    StopAmended,
 )
 from matching_engine.gateway.deps import Symbol, market_or_404
 from matching_engine.gateway.schemas import (
+    AmendStopRequest,
+    AmendStopResponse,
+    BatchCancelRequest,
+    BatchCancelResponse,
     BatchOrderRequest,
     BatchOrderResponse,
     BatchReplaceRequest,
     BatchReplaceResponse,
     CancelResponse,
+    CheckResponse,
     OrderRequest,
     OrderResponse,
+    ReduceRequest,
+    ReduceResponse,
     ReplaceRequest,
     ReplaceResponse,
     order_outcome,
@@ -53,10 +65,17 @@ ClientOrderId = Annotated[str, Path(pattern=rf"^[A-Za-z0-9._:-]{{1,{MAX_CLIENT_O
 
 @router.post("/markets/{symbol}/orders")
 async def place_order(request: Request, symbol: Symbol, body: OrderRequest) -> OrderResponse:
+    return await place(market_or_404(request, symbol), body)
+
+
+@router.post("/markets/{symbol}/orders/check")
+async def check_order(request: Request, symbol: Symbol, body: OrderRequest) -> CheckResponse:
+    """Whether the order would be accepted right now. Nothing is placed or logged."""
     worker = market_or_404(request, symbol)
-    template = _new_command(worker, body)
-    [(sc, events)] = await _submit(worker, [_numbered(template)])
-    return _placed(worker, template, sc, events)
+    # the id it would get, so that the check for a used one is as real as the rest
+    order = msgspec.structs.replace(_new_command(worker, body), order_id=worker.engine.last_seq + 1)
+    reason = worker.engine.check(order, worker.now())
+    return CheckResponse(ok=reason is None, reason=reason)
 
 
 @router.post("/markets/{symbol}/batch/orders")
@@ -65,6 +84,7 @@ async def place_orders(
 ) -> BatchOrderResponse:
     worker = market_or_404(request, symbol)
     templates = [_new_command(worker, item) for item in body.orders]
+    _throttle(worker, [t.account for t in templates])
     done = await _submit(worker, [_numbered(t) for t in templates])
     return BatchOrderResponse(
         results=[
@@ -80,6 +100,7 @@ async def replace_orders(
 ) -> BatchReplaceResponse:
     worker = market_or_404(request, symbol)
     commands = [_replace_command(worker, item, item.order_id, item.account) for item in body.orders]
+    _throttle(worker, [c.account for c in commands])
     done = await _submit(worker, [_fixed(c) for c in commands])
     return BatchReplaceResponse(
         results=[
@@ -89,18 +110,80 @@ async def replace_orders(
     )
 
 
+@router.post("/markets/{symbol}/batch/cancel")
+async def cancel_orders(
+    request: Request, symbol: Symbol, body: BatchCancelRequest
+) -> BatchCancelResponse:
+    worker = market_or_404(request, symbol)
+    commands = [CancelOrder(item.order_id, item.account) for item in body.orders]
+    done = await _submit(worker, [_fixed(c) for c in commands])
+    return BatchCancelResponse(
+        results=[
+            _cancelled(worker, command.order_id, sc, events)
+            for command, (sc, events) in zip(commands, done, strict=True)
+        ]
+    )
+
+
+@router.post("/markets/{symbol}/orders/{order_id}/reduce")
+async def reduce_order(
+    request: Request, symbol: Symbol, order_id: OrderId, account: Account, body: ReduceRequest
+) -> ReduceResponse:
+    """Take a quantity off a resting order. All that is left, or more, cancels it."""
+    worker = market_or_404(request, symbol)
+    try:
+        command = ReduceOrder(order_id, account, worker.spec.to_lots(body.quantity))
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    [(sc, events)] = await _submit(worker, [_fixed(command)])
+    outcome: Literal["reduced", "cancelled", "rejected"] = "rejected"
+    if isinstance(events[0], OrderReduced):
+        outcome = "reduced"
+    elif isinstance(events[0], OrderCancelled):
+        outcome = "cancelled"
+    return ReduceResponse(
+        order_id=order_id,
+        seq=sc.seq,
+        status=outcome,
+        events=[render_event(worker.spec, e) for e in events],
+    )
+
+
+@router.patch("/markets/{symbol}/stops/{order_id}")
+async def amend_stop(
+    request: Request, symbol: Symbol, order_id: OrderId, account: Account, body: AmendStopRequest
+) -> AmendStopResponse:
+    """Change a parked stop: its trigger, limit price, quantity or trail."""
+    worker = market_or_404(request, symbol)
+    try:
+        command = body.to_command(worker.spec, order_id, account)
+        parked = worker.engine.stops.get(order_id)
+        trigger = command.stop_price or (parked.stop_price if parked else 0)
+        worker.limits.check(command.qty, command.price, trigger or worker.engine.last_trade_price)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    _throttle(worker, [account])
+    [(sc, events)] = await _submit(worker, [_fixed(command)])
+    return AmendStopResponse(
+        order_id=order_id,
+        seq=sc.seq,
+        status="amended" if isinstance(events[0], StopAmended) else "rejected",
+        events=[render_event(worker.spec, e) for e in events],
+    )
+
+
 @router.delete("/markets/{symbol}/orders/{order_id}")
 async def cancel_order(
     request: Request, symbol: Symbol, order_id: OrderId, account: Account
 ) -> CancelResponse:
-    return await _cancel(market_or_404(request, symbol), order_id, account)
+    return await cancel(market_or_404(request, symbol), order_id, account)
 
 
 @router.patch("/markets/{symbol}/orders/{order_id}")
 async def replace_order(
     request: Request, symbol: Symbol, order_id: OrderId, account: Account, body: ReplaceRequest
 ) -> ReplaceResponse:
-    return await _replace(market_or_404(request, symbol), order_id, account, body)
+    return await amend(market_or_404(request, symbol), order_id, account, body)
 
 
 @router.delete("/markets/{symbol}/client-orders/{client_order_id}")
@@ -108,7 +191,7 @@ async def cancel_by_client_id(
     request: Request, symbol: Symbol, client_order_id: ClientOrderId, account: Account
 ) -> CancelResponse:
     worker = market_or_404(request, symbol)
-    return await _cancel(worker, _order_id(worker, account, client_order_id), account)
+    return await cancel(worker, order_id_of(worker, account, client_order_id), account)
 
 
 @router.patch("/markets/{symbol}/client-orders/{client_order_id}")
@@ -120,10 +203,10 @@ async def replace_by_client_id(
     body: ReplaceRequest,
 ) -> ReplaceResponse:
     worker = market_or_404(request, symbol)
-    return await _replace(worker, _order_id(worker, account, client_order_id), account, body)
+    return await amend(worker, order_id_of(worker, account, client_order_id), account, body)
 
 
-def _order_id(worker: MarketWorker, account: int, client_order_id: str) -> int:
+def order_id_of(worker: MarketWorker, account: int, client_order_id: str) -> int:
     known = worker.engine.client_orders.get((account, client_order_id))
     if known is None:
         raise HTTPException(
@@ -141,19 +224,33 @@ async def _submit(
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
 
 
+def _throttle(worker: MarketWorker, accounts: list[int]) -> None:
+    """Count new orders and amends against their accounts' rate; 429 if one is over it."""
+    if worker.rate is None:
+        return
+    for account in dict.fromkeys(accounts):
+        wait = worker.rate.wait(account, accounts.count(account))
+        if wait:
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                f"account {account} is over its rate limit",
+                headers={"Retry-After": str(math.ceil(wait))},
+            )
+
+
 def _numbered(template: NewOrder) -> Build:
     # The order id is the sequence number, assigned inside the worker.
     return lambda seq: msgspec.structs.replace(template, order_id=seq)
 
 
-def _fixed(command: ReplaceOrder) -> Build:
+def _fixed(command: ReplaceOrder | CancelOrder | ReduceOrder | AmendStop) -> Build:
     return lambda _seq: command
 
 
 def _new_command(worker: MarketWorker, body: OrderRequest) -> NewOrder:
     """Validate one new order; 422 before anything is sequenced."""
     try:
-        template = body.to_command(worker.spec, order_id=0)
+        template = body.to_command(worker.spec, order_id=0, now=worker.now())
         # A retry must get its first answer, even if the price has since moved away.
         known = worker.engine.client_orders.get((template.account, template.client_order_id))
         if known is None or not _is_retry(known.order, template):
@@ -199,8 +296,21 @@ def _placed(
     )
 
 
-async def _cancel(worker: MarketWorker, order_id: int, account: int) -> CancelResponse:
-    [(sc, events)] = await _submit(worker, [lambda _seq: CancelOrder(order_id, account)])
+async def place(worker: MarketWorker, body: OrderRequest) -> OrderResponse:
+    template = _new_command(worker, body)
+    _throttle(worker, [template.account])
+    [(sc, events)] = await _submit(worker, [_numbered(template)])
+    return _placed(worker, template, sc, events)
+
+
+async def cancel(worker: MarketWorker, order_id: int, account: int) -> CancelResponse:
+    [(sc, events)] = await _submit(worker, [_fixed(CancelOrder(order_id, account))])
+    return _cancelled(worker, order_id, sc, events)
+
+
+def _cancelled(
+    worker: MarketWorker, order_id: int, sc: SequencedCommand, events: list[Event]
+) -> CancelResponse:
     cancelled = any(isinstance(e, OrderCancelled) for e in events)
     return CancelResponse(
         order_id=order_id,
@@ -210,10 +320,11 @@ async def _cancel(worker: MarketWorker, order_id: int, account: int) -> CancelRe
     )
 
 
-async def _replace(
+async def amend(
     worker: MarketWorker, order_id: int, account: int, body: ReplaceRequest
 ) -> ReplaceResponse:
     command = _replace_command(worker, body, order_id, account)
+    _throttle(worker, [account])
     [(sc, events)] = await _submit(worker, [_fixed(command)])
     return _replaced(worker, order_id, sc, events)
 

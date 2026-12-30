@@ -51,6 +51,17 @@ def render(workers: Iterable[MarketWorker]) -> str:
     for name, kind, text, read in _METRICS:
         lines += [f"# HELP {name} {text}", f"# TYPE {name} {kind}"]
         lines += [f'{name}{{market="{_escape(w.spec.symbol)}"}} {read(w)}' for w in workers]
+    lines += [
+        "# HELP me_commit_seconds Time to log, sync and apply one batch.",
+        "# TYPE me_commit_seconds histogram",
+    ]
+    for w in workers:
+        market, seen = f'market="{_escape(w.spec.symbol)}"', w.commit_seconds
+        counts = seen.cumulative()
+        for bound, count in zip([*map(str, seen.bounds), "+Inf"], counts, strict=True):
+            lines.append(f'me_commit_seconds_bucket{{{market},le="{bound}"}} {count}')
+        lines.append(f"me_commit_seconds_sum{{{market}}} {seen.total}")
+        lines.append(f"me_commit_seconds_count{{{market}}} {counts[-1]}")
     return "\n".join(lines) + "\n"
 
 

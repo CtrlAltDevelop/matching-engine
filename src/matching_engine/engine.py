@@ -25,22 +25,15 @@ from matching_engine.controls import Controls
 from matching_engine.domain import (
     MAX_ICEBERG_SLICES,
     MAX_INT64,
-    BlockAccount,
     CancelAll,
-    CancelAllAfter,
-    CancelMarket,
     CancelOrder,
-    Command,
-    ExpireOrders,
     MarketMode,
     NewOrder,
     OrderType,
-    ReduceOrder,
     ReplaceOrder,
     SelfTradePrevention,
     SequencedCommand,
     SetMode,
-    SetRules,
     Side,
     TimeInForce,
 )
@@ -64,8 +57,6 @@ _NO_LIMIT = MAX_INT64
 
 
 _OPEN = MarketMode.OPEN  # bound once: an enum member lookup costs on the hot path
-# Commands that change no order by themselves, or are an operator's: allowed in every mode.
-_ANY_MODE = (SetMode, ExpireOrders, CancelAllAfter, CancelMarket, BlockAccount, SetRules)
 _MIN_EXPIRY_CAP = 1_024
 # How many client order ids a market remembers, oldest dropped first. Replay depends on it,
 # so it is part of the log format, not a setting.
@@ -269,7 +260,7 @@ class MatchingEngine:
         """Why ``o`` would be rejected if it were the next command, or ``None``. Changes nothing."""
         if o.client_order_id and (o.account, o.client_order_id) in self.client_orders:
             return RejectReason.DUPLICATE_CLIENT_ORDER_ID
-        refused = None if self.mode is _OPEN else self._refused_by_mode(o, 0, ts)
+        refused = None if self.mode is _OPEN else operations.refused_by_mode(self, o, 0, ts)
         if refused is not None:
             return refused.reason
         why = None if self.controls is None else operations.refused(self, o)
@@ -344,19 +335,6 @@ class MatchingEngine:
                 self.book.remove(order)
         elif self.book.dirty is not None:
             self.book.dirty.setdefault(order.order_id, CHANGED)
-
-    def _refused_by_mode(self, cmd: Command, seq: int, ts: int) -> OrderRejected | None:
-        """The rejection for a command the current mode does not allow, else ``None``."""
-        if isinstance(cmd, _ANY_MODE) or self.mode is MarketMode.AUCTION:
-            return None
-        if self.mode is MarketMode.HALTED:
-            reason = RejectReason.MARKET_HALTED
-        elif isinstance(cmd, CancelOrder | CancelAll | ReduceOrder):
-            return None
-        else:
-            reason = RejectReason.CANCEL_ONLY
-        order_id = 0 if isinstance(cmd, CancelAll) else cmd.order_id
-        return OrderRejected(seq, ts, order_id, cmd.account, reason)
 
     def _park_stop(self, o: NewOrder, seq: int, ts: int, *, dry: bool = False) -> list[Event]:
         reason = self._validate(o, ts)

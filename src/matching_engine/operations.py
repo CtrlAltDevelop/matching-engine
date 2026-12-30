@@ -52,6 +52,8 @@ if TYPE_CHECKING:
     from matching_engine.engine import MatchingEngine
 
 _BPS = 10_000
+# Commands that change no order by themselves, or are an operator's: allowed in every mode.
+_ANY_MODE = (SetMode, ExpireOrders, CancelAllAfter, CancelMarket, BlockAccount, SetRules)
 
 
 def apply(engine: MatchingEngine, cmd: Command, seq: int, ts: int) -> list[Event]:
@@ -219,7 +221,7 @@ def gate(
     if controls is not None and 0 < controls.due <= ts:
         timed = _timed_events(engine, seq, ts)
     if engine.mode is not MarketMode.OPEN:
-        closed = engine._refused_by_mode(cmd, seq, ts)
+        closed = refused_by_mode(engine, cmd, seq, ts)
         if closed is not None:
             return timed, closed
     if engine._expiries and engine._expiries[0][0] <= ts:
@@ -277,6 +279,22 @@ def decrement(
     else:
         events.append(OrderCancelled(seq, ts, o.order_id, o.account, cut, why))
     return left
+
+
+def refused_by_mode(
+    engine: MatchingEngine, cmd: Command, seq: int, ts: int
+) -> OrderRejected | None:
+    """The rejection for a command the current mode does not allow, else ``None``."""
+    if isinstance(cmd, _ANY_MODE) or engine.mode is MarketMode.AUCTION:
+        return None
+    if engine.mode is MarketMode.HALTED:
+        reason = RejectReason.MARKET_HALTED
+    elif isinstance(cmd, CancelOrder | CancelAll | ReduceOrder):
+        return None
+    else:
+        reason = RejectReason.CANCEL_ONLY
+    order_id = 0 if isinstance(cmd, CancelAll) else cmd.order_id
+    return OrderRejected(seq, ts, order_id, cmd.account, reason)
 
 
 def refused(engine: MatchingEngine, cmd: Command) -> RejectReason | None:

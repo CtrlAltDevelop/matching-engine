@@ -19,19 +19,30 @@ end.
 
 from __future__ import annotations
 
+import errno
 import itertools
 import logging
+import os
+import shutil
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import BinaryIO
 
 import msgspec
 
+from matching_engine._lock import lock_directory
 from matching_engine.domain import SequencedCommand
 from matching_engine.engine import MatchingEngine
 from matching_engine.events import Event
 from matching_engine.snapshot import SnapshotError, is_intact, read_snapshot, write_snapshot
-from matching_engine.wal import SegmentReader, SegmentWriter, TornTail, WalCorruptionError
+from matching_engine.wal import (
+    SegmentReader,
+    SegmentWriter,
+    TornTail,
+    WalCorruptionError,
+    fsync_directory,
+)
 
 log = logging.getLogger(__name__)
 
@@ -50,7 +61,13 @@ class RecoveryReport(msgspec.Struct, frozen=True):
 
 class Journal:
     def __init__(
-        self, root: Path, *, fsync: bool = True, keep_snapshots: int = 2, history_seconds: int = 0
+        self,
+        root: Path,
+        *,
+        fsync: bool = True,
+        keep_snapshots: int = 2,
+        history_seconds: int = 0,
+        archive: Path | None = None,
     ) -> None:
         if keep_snapshots < 1:
             raise ValueError("keep at least one snapshot")
@@ -58,11 +75,29 @@ class Journal:
         self.fsync = fsync
         self.keep_snapshots = keep_snapshots
         self.history_seconds = history_seconds  # also keep any log written this recently
+        # Where segments go once recovery no longer needs them; ``None`` deletes them.
+        self.archive = archive
         self.wal_dir = root / "wal"
         self.snapshot_dir = root / "snapshots"
         self._corrupt: set[Path] = set()  # failed to verify: never counted when pruning
         self._writer: SegmentWriter | None = None
         self._segment_first_seq = 0
+        self._lock: BinaryIO | None = None
+
+    def lock(self) -> None:
+        """Claim the directory for this process until :meth:`unlock` or :meth:`close`.
+
+        Raises ``DirectoryLockedError`` if another process has it: two writers
+        would interleave their records and ruin the log. Call it before
+        :meth:`recover`, which truncates a torn tail.
+        """
+        if self._lock is None:
+            self._lock = lock_directory(self.root)
+
+    def unlock(self) -> None:
+        if self._lock is not None:
+            self._lock.close()
+            self._lock = None
 
     # -- recovery -----------------------------------------------------------
 
@@ -110,6 +145,9 @@ class Journal:
         """Start appending after recovery: onto the newest segment, or a new one."""
         self.wal_dir.mkdir(parents=True, exist_ok=True)
         self.snapshot_dir.mkdir(parents=True, exist_ok=True)
+        if self.fsync:  # or a power cut could lose the directories, and the log in them
+            fsync_directory(self.root)
+            fsync_directory(self.root.parent)
         segments = self._segments()
         if segments:
             self._segment_first_seq, path = segments[-1]
@@ -146,6 +184,7 @@ class Journal:
         if self._writer is not None:
             self._writer.close()
             self._writer = None
+        self.unlock()
 
     def _prune(self) -> None:
         """Drop snapshots beyond the retention count and segments none of them need."""
@@ -168,7 +207,16 @@ class Journal:
         segments = self._segments()
         for (_, path), (next_first, _) in itertools.pairwise(segments):
             if next_first - 1 <= oldest_kept:
-                path.unlink()
+                self._retire(path)
+
+    def _retire(self, segment: Path) -> None:
+        if self.archive is None:
+            segment.unlink()
+            return
+        try:
+            archive_segment(segment, self.archive / "wal", fsync=self.fsync)
+        except OSError as exc:  # matching can go on; the next checkpoint tries again
+            log.error("could not archive %s, keeping it: %s", segment, exc)
 
     def _history_anchors(
         self, snapshots: list[tuple[int, Path]], newest: set[Path]
@@ -265,6 +313,95 @@ def read_history(
         yield sc, engine.process(sc) if engine is not None and applied else None
     for reader in tails:
         log.warning("torn WAL tail in %s: %s", reader.path.name, reader.torn)
+
+
+def state_at(root: Path, seq: int) -> MatchingEngine:
+    """The engine as it was right after ``seq``, rebuilt without changing anything on disk."""
+    engine = MatchingEngine()
+    for snapshot_seq, path in reversed(_numbered(root / "snapshots", _SNAPSHOT_SUFFIX)):
+        if snapshot_seq <= seq:
+            try:
+                engine = read_snapshot(path)[0]
+                break
+            except SnapshotError as exc:
+                log.error("skipping snapshot: %s", exc)
+    for sc in _scan(_numbered(root / "wal", _SEGMENT_SUFFIX), engine.last_seq, []):
+        if sc.seq > seq:
+            break
+        engine.process(sc)
+    if engine.last_seq != seq:
+        raise ValueError(f"{root}: the log ends at seq {engine.last_seq}")
+    return engine
+
+
+def last_seq(root: Path) -> int:
+    """The newest sequence number on disk, 0 for a market that has none."""
+    segments = _numbered(root / "wal", _SEGMENT_SUFFIX)
+    if not segments:
+        return 0
+    first, path = segments[-1]
+    return first - 1 + sum(1 for _ in SegmentReader(path))
+
+
+def follow(
+    root: Path,
+    after: int,
+    *,
+    poll_seconds: float = 0.2,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Iterator[SequencedCommand]:
+    """Every record later than ``after``, then new ones as a running gateway writes them.
+
+    Never ends and never writes. A record can appear a moment before its fsync
+    completes. Raises ``WalCorruptionError`` if the log it needs has been pruned.
+    """
+    last = after
+    segment, offset = 0, 0
+    while True:
+        started = [s for s in _numbered(root / "wal", _SEGMENT_SUFFIX) if s[0] <= last + 1]
+        if started:
+            first, path = started[-1]
+            if first != segment:
+                segment, offset = first, 0
+            reader = SegmentReader(path, offset)
+            try:
+                for sc in reader:
+                    if sc.seq <= last:
+                        continue
+                    if sc.seq != last + 1:
+                        raise WalCorruptionError(f"{path}: expected seq {last + 1}, got {sc.seq}")
+                    yield sc
+                    last = sc.seq
+            except FileNotFoundError:
+                continue  # pruned between listing and opening
+            offset = reader.valid_end
+        elif after or _numbered(root / "wal", _SEGMENT_SUFFIX):
+            raise WalCorruptionError(f"{root}: records after seq {last} have been pruned")
+        sleep(poll_seconds)
+
+
+def archive_segment(segment: Path, directory: Path, *, fsync: bool = True) -> None:
+    """Move a sealed segment, leaving a whole copy in one place or the other at all times."""
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / segment.name
+    try:
+        segment.replace(target)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:  # anything but another filesystem
+            raise
+        tmp = target.with_suffix(".tmp")
+        with segment.open("rb") as source, tmp.open("wb") as copy:
+            shutil.copyfileobj(source, copy)
+            copy.flush()
+            if fsync:
+                os.fsync(copy.fileno())
+        tmp.replace(target)
+        if fsync:
+            fsync_directory(directory)
+        segment.unlink()
+        return
+    if fsync:
+        fsync_directory(directory)
 
 
 def _engine_at(root: Path, seq: int) -> MatchingEngine:

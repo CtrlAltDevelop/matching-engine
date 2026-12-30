@@ -8,6 +8,74 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+### Added
+
+Orders:
+
+- `min_quantity`, `post_only_slide`, `max_slippage`, `oco_group` (one cancels
+  other), `if_touched` triggers, the `market_to_limit` type, `day` time in force
+  and `decrement` self-trade prevention.
+- Amend a parked stop, `PATCH /markets/{symbol}/stops/{order_id}`; reduce an order
+  by a quantity, `POST .../orders/{order_id}/reduce`; `post_only` on amends.
+- Batch cancel, `POST /markets/{symbol}/batch/cancel`, and a check that places
+  nothing, `POST /markets/{symbol}/orders/check`.
+- Order entry over a WebSocket, `/markets/{symbol}/orders/ws`.
+
+Accounts (`ME_ACCOUNT_API=1`):
+
+- Mass cancel by side and price range; a cancel-all timer (`cancel-after`); fills;
+  queue position; order status by client order id; `?events=all` on the account
+  socket.
+
+Operators (`ME_ADMIN_TOKEN`):
+
+- Market rules: open orders per account, absolute price limits and a volatility
+  breaker. Block an account, cancel a whole market, close a market for a set time
+  (`reopen_after`), and a drop copy of every event.
+
+Market data:
+
+- Indicative auction price, cost estimate, grouped depth, `?feed=trades` and
+  `?feed=bbo`, paging for trades and a time range for candles.
+
+Running it:
+
+- `ME_RATE_LIMIT` per account, `ME_ARCHIVE_DIR` for old log segments and the
+  `me_commit_seconds` histogram.
+- `matching-engine book` (at any past `seq`), `trades` (CSV) and `tail`.
+
+### Fixed
+
+- Closing an auction to `halted` or `cancel_only` no longer fires its parked stops,
+  which traded on a closed market.
+- A damaged length near the end of a log is reported as corruption. It was taken
+  for a torn write, and the acknowledged records after it were dropped.
+- Two gateways can no longer open the same data directory and ruin each other's log.
+- A new market's directories are fsynced, so a power cut cannot lose them.
+- Expiry dates of orders that are gone no longer pile up in memory, and no longer
+  cause needless expiry records in the log.
+- Shutdown finishes and checkpoints every market even if one of them fails.
+- Settings that cannot work (`ME_QUEUE_MAX=0`, a market listed twice, an infinite
+  tick size) stop startup instead of failing later or being ignored.
+- A log record with an unknown code is reported as such, not as an `IndexError`.
+
+### Performance
+
+- Against 0.4.1 on an Apple M4: matching about 8% faster, decoding the log about
+  25%, encoding a snapshot of a large book about 20%.
+- Slower: encoding a log record by about 5% (0.03 µs), and a snapshot full of client
+  order ids by about 10%.
+
+### Compatibility
+
+- Logs and snapshots from 0.3 and 0.4 load and replay identically. 0.4 cannot read a
+  log that uses the new commands or options (record kind 10); one that uses none of
+  them stays readable.
+- The admin route logs mode changes as kind 10, so 0.4 cannot read a log once the
+  mode has been changed.
+- Code that calls `MatchingEngine` directly keeps the old behaviour when an auction
+  closes unless it passes `SetMode(hold_stops=True)`.
+
 ## [0.4.1] — 2026-12-27
 
 - Search engines: canonical URL on the published web page.

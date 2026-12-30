@@ -41,7 +41,8 @@ On recovery:
 
 | What the reader finds | Diagnosis | Action |
 |---|---|---|
-| Record extends past end-of-file | torn write | truncate from that record |
+| Record extends past end-of-file, and no intact record follows | torn write | truncate from that record |
+| Record extends past end-of-file, but an intact record follows (a damaged length) | **corruption** | refuse to start |
 | Checksum fails and nothing but EOF/zeros follows | torn write | truncate from that record |
 | Zero-filled bytes where a header should be | torn write (pre-extended file) | truncate |
 | Checksum fails and valid-looking data follows | **corruption** | refuse to start |

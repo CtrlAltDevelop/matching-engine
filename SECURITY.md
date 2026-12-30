@@ -23,17 +23,21 @@ anywhere reachable from the internet, know that the gateway has:
 - **No risk checks or balances.** Nothing stops an account from buying what
   it cannot pay for; that belongs to a ledger/risk service in front of the
   sequencer.
-- **No rate limiting** beyond a bounded queue per market, which returns 503
-  when full rather than growing without bound.
+- **No rate limiting by default** beyond a bounded queue per market, which
+  returns 503 when full rather than growing without bound. `ME_RATE_LIMIT` limits
+  orders per account, but the account is taken on trust, so it guards against a
+  runaway client, not a hostile one.
 - **No TLS.** Terminate it at a proxy.
 
 Some features widen what an unauthenticated caller can see or do. They are off
 unless configured:
 
 - `ME_ACCOUNT_API=1` adds a per-account execution feed, open-order and status
-  queries, and mass cancel. None of them authenticates the account: enabling it
+  queries, fills, mass cancel and a cancel timer. None of them authenticates the account: enabling it
   lets any caller watch and cancel any account's orders.
-- `ME_ADMIN_TOKEN` adds the halt and cancel-only route, protected by that one
+- `ME_ADMIN_TOKEN` adds the operator routes: market mode and rules, blocking
+  accounts, cancelling a whole market and a live feed of every account's events.
+  They are protected by that one
   shared secret. It is compared in constant time, but sent in clear without a
   TLS proxy, is not rate limited and leaves no record of who used it.
 

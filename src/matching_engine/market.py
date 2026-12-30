@@ -28,7 +28,8 @@ class MarketSpec:
             spec = cls(symbol, Decimal(tick), Decimal(lot))
         except (ValueError, InvalidOperation) as exc:
             raise ValueError(f"expected SYMBOL:TICK:LOT, got {text!r}") from exc
-        if not symbol or spec.tick_size <= 0 or spec.lot_size <= 0:
+        steps = (spec.tick_size, spec.lot_size)
+        if not symbol or not all(step.is_finite() and step > 0 for step in steps):
             raise ValueError(f"invalid market spec {text!r}")
         return spec
 

@@ -26,11 +26,12 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from matching_engine.domain import CancelAll, Command, ExpireOrders, MarketMode, SequencedCommand
+from matching_engine.domain import CancelAll, Command, ExpireOrders, SequencedCommand
 from matching_engine.engine import MatchingEngine
-from matching_engine.events import CancelReason, Event, OrderCancelled, OrderRejected, Trade
+from matching_engine.events import Event, OrderRejected, Trade
+from matching_engine.gateway.histogram import Histogram
 from matching_engine.gateway.history import ClosedOrders, TradeHistory
-from matching_engine.gateway.limits import Limits
+from matching_engine.gateway.limits import Limits, RateLimiter
 from matching_engine.gateway.marketdata import MarketDataHub
 from matching_engine.journal import Journal, RecoveryReport
 from matching_engine.market import MarketSpec
@@ -57,15 +58,6 @@ type Build = Callable[[int], Command]
 EXPIRY_POLL_SECONDS = 0.2
 
 
-def _answer(command: Command, events: list[Event]) -> list[Event]:
-    """What one caller is told: other orders that expired on the way are not its business."""
-    if type(command) is ExpireOrders:
-        return events
-    return [
-        e for e in events if not (type(e) is OrderCancelled and e.reason is CancelReason.EXPIRED)
-    ]
-
-
 class MarketWorker:
     def __init__(
         self,
@@ -81,12 +73,14 @@ class MarketWorker:
         clock: Callable[[], int] = time.time_ns,
         track_closed: bool = False,
         limits: Limits | None = None,
+        rate_limit: int = 0,
     ) -> None:
         self.spec = spec
         self.engine = engine
         self.hub = hub
         self.closed = ClosedOrders() if track_closed else None
         self.limits = limits or Limits()
+        self.rate = RateLimiter(rate_limit) if rate_limit else None
         self.history = TradeHistory()
         self._journal = journal
         self._clock = clock
@@ -106,6 +100,7 @@ class MarketWorker:
         self.batches = 0
         self.trades = 0
         self.rejects = 0
+        self.commit_seconds = Histogram()  # from a batch's first append to its last answer
 
     @property
     def queue_depth(self) -> int:
@@ -127,10 +122,13 @@ class MarketWorker:
         if self._task is not None and not self._task.done():
             await self._queue.put(_STOP)
             await self._task
-        if self.failure is None:  # a failed log is left exactly as it was for inspection
-            if self._since_snapshot:
-                await self._checkpoint()
-            self._journal.close()
+        try:
+            if self.failure is None:  # a failed log is left exactly as it was for inspection
+                if self._since_snapshot:
+                    await self._checkpoint()
+                self._journal.close()
+        finally:
+            self._journal.unlock()
 
     async def submit(self, build: Build) -> tuple[SequencedCommand, list[Event]]:
         """Queue one command and wait until it is durable and applied."""
@@ -180,7 +178,7 @@ class MarketWorker:
         while True:
             await asyncio.sleep(EXPIRY_POLL_SECONDS)
             due = self.engine.next_expiry()
-            if not due or due > self._clock() or self.engine.mode is MarketMode.HALTED:
+            if not due or due > self._clock():
                 continue
             # a full or failed queue: the next command expires it, or the next poll
             with contextlib.suppress(MarketUnavailableError):
@@ -223,6 +221,7 @@ class MarketWorker:
             self._fail_queued(exc)
 
     async def _commit(self, batch: list[_Request]) -> None:
+        started = time.perf_counter()
         sequencer, journal = self._sequencer, self._journal
         stamped = [sequencer.stamp(r.build(sequencer.next_seq)) for r in batch]
         for sc in stamped:
@@ -231,13 +230,17 @@ class MarketWorker:
             await asyncio.to_thread(journal.sync)
         else:
             journal.sync()
-        process = self.engine.process
+        engine = self.engine
+        process = engine.process
         published: list[Event] = []
         for request, sc in zip(batch, stamped, strict=True):
             events = process(sc)
             published += events
             if not request.future.done():  # the caller may have disconnected
-                request.future.set_result((sc, _answer(sc.command, events)))
+                # What time did to other orders on the way is not this caller's business.
+                mine = events[engine.leading :] if engine.leading else events
+                request.future.set_result((sc, mine))
+        self.commit_seconds.observe(time.perf_counter() - started)
         self.commands += len(batch)
         self.batches += 1
         for event in published:

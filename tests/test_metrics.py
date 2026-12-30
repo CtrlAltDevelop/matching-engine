@@ -41,6 +41,12 @@ def test_metrics_report_what_each_market_has_done(tmp_path: Path) -> None:
     assert values[f"me_subscribers_dropped_total{btc}"] == 0
     assert values[f"me_market_failed{btc}"] == 0
     assert values['me_commands_total{market="ETH-USDT"}'] == 0
+    assert values['me_commit_seconds_count{market="BTC-USDT"}'] == 4
+    assert values['me_commit_seconds_bucket{market="BTC-USDT",le="+Inf"}'] == 4
+    assert values['me_commit_seconds_sum{market="BTC-USDT"}'] > 0
     for name in {key.split("{")[0] for key in values}:
+        if name.startswith("me_commit_seconds_"):
+            continue  # a histogram declares its name once, for all of its series
         assert f"# HELP {name} " in response.text
         assert f"# TYPE {name} " in response.text
+    assert "# TYPE me_commit_seconds histogram" in response.text

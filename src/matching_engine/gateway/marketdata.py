@@ -23,7 +23,8 @@ import msgspec
 from matching_engine.book import CHANGED, REMOVED, Depth, DepthLevel
 from matching_engine.domain import Side
 from matching_engine.engine import MatchingEngine
-from matching_engine.events import Event, OrderTriggered, Trade
+from matching_engine.events import Event, ModeChanged, OrderTriggered, RulesChanged, Trade
+from matching_engine.gateway.schemas import render_event
 from matching_engine.market import MarketSpec
 
 
@@ -50,7 +51,12 @@ class MarketDataHub:
         self._subscriber_queue = subscriber_queue
         self._subscribers: set[Subscriber] = set()
         self._accounts: dict[int, set[Subscriber]] = {}
+        self._lifecycle: dict[int, set[Subscriber]] = {}  # also in _accounts, for the fills
         self._incremental: set[Subscriber] = set()
+        self._trades: set[Subscriber] = set()
+        self._bbo: set[Subscriber] = set()
+        self._last_bbo: Depth | None = None
+        self._events: set[Subscriber] = set()  # the operator's drop copy
         self._feed_seq = 0
         self._orders: set[Subscriber] = set()  # the L3 feed
         self._l3_seq = 0
@@ -61,8 +67,17 @@ class MarketDataHub:
     @property
     def subscribers(self) -> int:
         accounts = sum(len(group) for group in self._accounts.values())
-        public = len(self._subscribers) + len(self._incremental) + len(self._orders)
-        return public + accounts
+        return accounts + sum(map(len, self._public()))
+
+    def _public(self) -> tuple[set[Subscriber], ...]:
+        return (
+            self._subscribers,
+            self._incremental,
+            self._orders,
+            self._trades,
+            self._bbo,
+            self._events,
+        )
 
     def subscribe(self, engine: MatchingEngine) -> tuple[Subscriber, str]:
         """Register a subscriber and return the depth snapshot to send it first."""
@@ -90,6 +105,28 @@ class MarketDataHub:
         }
         return subscriber, msgspec.json.encode(snapshot).decode()
 
+    def subscribe_trades(self, engine: MatchingEngine) -> tuple[Subscriber, str]:
+        """Public trades and nothing else."""
+        return self._join(self._trades), self._hello(engine)
+
+    def subscribe_events(self, engine: MatchingEngine) -> tuple[Subscriber, str]:
+        """Every event, accounts included: for operators."""
+        return self._join(self._events), self._hello(engine)
+
+    def subscribe_bbo(self, engine: MatchingEngine) -> tuple[Subscriber, str]:
+        """The best bid and ask, whenever either changes."""
+        self._last_bbo = engine.book.depth(1)
+        return self._join(self._bbo), self._bbo_message(engine.last_seq, self._last_bbo)
+
+    def _join(self, group: set[Subscriber]) -> Subscriber:
+        subscriber = Subscriber(self._subscriber_queue)
+        group.add(subscriber)
+        return subscriber
+
+    def _hello(self, engine: MatchingEngine, **about: object) -> str:
+        head = {"type": "subscribed", "symbol": self.spec.symbol}
+        return msgspec.json.encode(head | about | {"seq": engine.last_seq}).decode()
+
     def subscribe_l3(self, engine: MatchingEngine) -> tuple[Subscriber, str]:
         """Register for per-order changes; return the whole book to send first."""
         book = engine.book
@@ -112,35 +149,39 @@ class MarketDataHub:
         shown = {"price": spec.price(price), "qty": spec.qty(qty)}
         return {"order_id": order_id, "side": side} | shown
 
-    def subscribe_account(self, account: int, engine: MatchingEngine) -> tuple[Subscriber, str]:
-        """Register for one account's executions; return the greeting to send first."""
-        subscriber = Subscriber(self._subscriber_queue)
-        self._accounts.setdefault(account, set()).add(subscriber)
-        hello = {
-            "type": "subscribed",
-            "symbol": self.spec.symbol,
-            "account": account,
-            "seq": engine.last_seq,
-        }
-        return subscriber, msgspec.json.encode(hello).decode()
+    def subscribe_account(
+        self, account: int, engine: MatchingEngine, *, lifecycle: bool = False
+    ) -> tuple[Subscriber, str]:
+        """Register for one account's executions; return the greeting to send first.
+
+        With ``lifecycle``, also for everything else that happens to its orders.
+        """
+        subscriber = self._join(self._accounts.setdefault(account, set()))
+        if lifecycle:
+            self._lifecycle.setdefault(account, set()).add(subscriber)
+        return subscriber, self._hello(engine, account=account)
 
     def unsubscribe(self, subscriber: Subscriber) -> None:
-        self._subscribers.discard(subscriber)
-        self._incremental.discard(subscriber)
-        self._orders.discard(subscriber)
-        for account, group in list(self._accounts.items()):
-            group.discard(subscriber)
-            if not group:
-                del self._accounts[account]
+        for public in self._public():
+            public.discard(subscriber)
+        for accounts in (self._accounts, self._lifecycle):
+            for account, group in list(accounts.items()):
+                group.discard(subscriber)
+                if not group:
+                    del accounts[account]
 
     def publish(self, events: Iterable[Event], engine: MatchingEngine) -> None:
         """Push one batch's executions and trades, then the new depth if it changed."""
-        if self._accounts:
+        if self._accounts or self._events:
             events = list(events)
             self._publish_accounts(events)
+            for e in events if self._events else ():
+                self._broadcast(self._event_message(e), self._events)
         if not self._orders:
             engine.book.dirty = None
-        if not (self._subscribers or self._incremental or self._orders):
+        # The L2 depth is only built for those who get it.
+        wants_depth = bool(self._subscribers or self._incremental)
+        if not (wants_depth or self._orders or self._trades or self._bbo):
             return
         spec = self.spec
         for e in events:
@@ -155,17 +196,26 @@ class MarketDataHub:
                     "qty": spec.qty(e.qty),
                     "taker_side": e.taker_side,
                 }
-                self._broadcast(msgspec.json.encode(trade).decode())
+                message = msgspec.json.encode(trade).decode()
+                self._broadcast(message, self._subscribers)
+                self._broadcast(message, self._trades)
                 if self._incremental:
                     self._broadcast_incremental(trade)
                 if self._orders:
                     self._broadcast_l3(trade)
-        depth = engine.book.depth(self._depth_levels)
-        if depth != self._last_depth:
-            self._last_depth = depth
-            self._broadcast(self._depth_message(engine.last_seq, depth))
-        if self._incremental:
-            self._publish_changes(depth, engine.last_seq)
+        if wants_depth:
+            depth = engine.book.depth(self._depth_levels)
+            if depth != self._last_depth:
+                self._last_depth = depth
+                if self._subscribers:
+                    self._broadcast(self._depth_message(engine.last_seq, depth), self._subscribers)
+            if self._incremental:
+                self._publish_changes(depth, engine.last_seq)
+        if self._bbo:
+            best = engine.book.depth(1)
+            if best != self._last_bbo:
+                self._last_bbo = best
+                self._broadcast(self._bbo_message(engine.last_seq, best), self._bbo)
         if self._orders:
             self._publish_orders(engine)
 
@@ -222,9 +272,28 @@ class MarketDataHub:
         spec = self.spec
         return [[spec.price(p), spec.qty(q), orders] for p, (q, orders) in levels.items()]
 
+    def _event_message(self, e: Event) -> str:
+        body = {"symbol": self.spec.symbol} | render_event(self.spec, e)
+        return msgspec.json.encode(body).decode()
+
+    def _bbo_message(self, seq: int, best: Depth) -> str:
+        def touch(levels: list[DepthLevel]) -> list[object] | None:
+            return self._render(_levels(levels))[0] if levels else None
+
+        head = {"type": "bbo", "symbol": self.spec.symbol, "seq": seq}
+        return msgspec.json.encode(
+            head | {"bid": touch(best.bids), "ask": touch(best.asks)}
+        ).decode()
+
     def _publish_accounts(self, events: list[Event]) -> None:
         spec = self.spec
         for e in events:
+            if self._lifecycle and not isinstance(
+                e, Trade | OrderTriggered | ModeChanged | RulesChanged
+            ):
+                group = self._lifecycle.get(e.account)
+                if group:
+                    self._broadcast(self._event_message(e), group)
             if type(e) is OrderTriggered:
                 self._notify(e.account, "order_triggered", e.seq, e.ts, {"order_id": e.order_id})
             elif type(e) is Trade:
@@ -268,8 +337,8 @@ class MarketDataHub:
         }
         return msgspec.json.encode(message).decode()
 
-    def _broadcast(self, message: str) -> None:
-        for subscriber in list(self._subscribers):
+    def _broadcast(self, message: str, group: set[Subscriber]) -> None:
+        for subscriber in list(group):
             self._send(subscriber, message)
 
     def _send(self, subscriber: Subscriber, message: str) -> None:

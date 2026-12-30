@@ -42,6 +42,9 @@ from sortedcontainers import SortedList
 
 from matching_engine.domain import Side
 
+NO_KEY = 1 << 70  # beyond every price and limit
+_BUY = Side.BUY  # bound once: an enum member lookup costs on the hot path
+
 
 class RestingOrder:
     """A live order on the book. Mutable: fills decrement ``remaining`` in place."""
@@ -97,19 +100,6 @@ class PriceLevel:
         self.head: RestingOrder | None = None
         self.tail: RestingOrder | None = None
 
-    def append(self, order: RestingOrder) -> None:
-        tail = self.tail
-        order.prev = tail
-        order.next = None
-        if tail is None:
-            self.head = order
-        else:
-            tail.next = order
-        self.tail = order
-        self.qty += order.remaining
-        self.hidden += order.hidden
-        self.count += 1
-
     def unlink(self, order: RestingOrder) -> None:
         prev, nxt = order.prev, order.next
         if prev is None:
@@ -135,27 +125,21 @@ class PriceLevel:
 class BookSide:
     """One side of the book. See the module docstring for the key convention."""
 
-    __slots__ = ("keys", "levels", "side", "sign")
+    __slots__ = ("best_key", "keys", "levels", "side", "sign")
 
     def __init__(self, side: Side) -> None:
         self.side = side
         self.sign = -1 if side is Side.BUY else 1
         self.levels: dict[int, PriceLevel] = {}
         self.keys: SortedList[int] = SortedList()
+        # ``keys[0]``, which costs several calls to ask for. NO_KEY while the side is empty.
+        self.best_key = NO_KEY
 
     def key(self, price: int) -> int:
         return price * self.sign
 
     def best(self) -> PriceLevel | None:
-        return self.levels[self.keys[0]] if self.keys else None
-
-    def add(self, order: RestingOrder) -> None:
-        key = order.price * self.sign
-        level = self.levels.get(key)
-        if level is None:
-            level = self.levels[key] = PriceLevel(order.price)
-            self.keys.add(key)
-        level.append(order)
+        return self.levels.get(self.best_key)
 
     def remove(self, order: RestingOrder) -> None:
         key = order.price * self.sign
@@ -164,6 +148,8 @@ class BookSide:
         if level.head is None:
             del self.levels[key]
             self.keys.remove(key)
+            if key == self.best_key:
+                self.best_key = self.keys[0] if self.keys else NO_KEY
 
     def __iter__(self) -> Iterator[PriceLevel]:
         """Levels from best to worst."""
@@ -172,7 +158,7 @@ class BookSide:
             yield levels[key]
 
 
-class DepthLevel(msgspec.Struct, frozen=True, array_like=True):
+class DepthLevel(msgspec.Struct, frozen=True, gc=False, array_like=True):
     """One aggregated L2 level: ``[price, qty, orders]`` on the wire."""
 
     price: int
@@ -187,7 +173,7 @@ class Depth(msgspec.Struct, frozen=True):
     asks: list[DepthLevel]
 
 
-class BookEntry(msgspec.Struct, frozen=True, array_like=True):
+class BookEntry(msgspec.Struct, frozen=True, gc=False, array_like=True):
     """One L3 entry: an individual resting order, in queue position."""
 
     order_id: int
@@ -234,7 +220,24 @@ class OrderBook:
             self._index(self._accounts, order)
         if self.dirty is not None:
             self.dirty[order.order_id] = MOVED if order.order_id in self.dirty else ADDED
-        self.side(order.side).add(order)
+        # In one piece rather than a method per layer: this runs for every resting order.
+        side = self.bids if order.side is _BUY else self.asks
+        key = order.price * side.sign
+        level = side.levels.get(key)
+        if level is None:
+            level = side.levels[key] = PriceLevel(order.price)
+            side.keys.add(key)
+            side.best_key = min(side.best_key, key)
+        tail = level.tail
+        if tail is None:
+            level.head = order
+        else:
+            tail.next = order
+            order.prev = tail
+        level.tail = order
+        level.qty += order.remaining
+        level.hidden += order.hidden
+        level.count += 1
 
     def remove(self, order: RestingOrder) -> None:
         del self.orders[order.order_id]
@@ -248,7 +251,7 @@ class OrderBook:
                 del self.dirty[order.order_id]  # came and went unseen
             else:
                 self.dirty[order.order_id] = REMOVED
-        self.side(order.side).remove(order)
+        (self.bids if order.side is _BUY else self.asks).remove(order)
 
     def reduce(self, order: RestingOrder, remaining: int) -> None:
         """Shrink a resting order to ``remaining`` lots in all, keeping its queue position.
@@ -272,16 +275,23 @@ class OrderBook:
 
     def crossed(self) -> bool:
         """Whether the best bid reaches the best ask: only after an auction's collection."""
-        bids, asks = self.bids.keys, self.asks.keys
-        return bool(bids and asks) and -bids[0] >= asks[0]
+        # keys, so the bid is negated: with a side empty its key is far beyond the other's
+        return self.bids.best_key + self.asks.best_key <= 0
 
-    def orders_of(self, account: int) -> list[RestingOrder]:
-        """One account's resting orders, in the order :meth:`entries` yields them."""
+    def count_of(self, account: int) -> int:
+        """How many orders the account has resting."""
+        return len(self._by_account().get(account, ()))
+
+    def _by_account(self) -> dict[int, dict[int, RestingOrder]]:
         if self._accounts is None:
             self._accounts = {}
             for order in self.orders.values():
                 self._index(self._accounts, order)
-        return sorted(self._accounts.get(account, {}).values(), key=_priority)
+        return self._accounts
+
+    def orders_of(self, account: int) -> list[RestingOrder]:
+        """One account's resting orders, in the order :meth:`entries` yields them."""
+        return sorted(self._by_account().get(account, {}).values(), key=_priority)
 
     @staticmethod
     def _index(accounts: dict[int, dict[int, RestingOrder]], order: RestingOrder) -> None:
@@ -301,6 +311,23 @@ class OrderBook:
     def depth(self, levels: int | None = None) -> Depth:
         """L2 depth, at most ``levels`` per side (all levels when ``None``)."""
         return Depth(bids=_aggregate(self.bids, levels), asks=_aggregate(self.asks, levels))
+
+    def grouped_depth(self, step: int, levels: int) -> Depth:
+        """L2 depth in buckets of ``step`` ticks: bids rounded down, asks rounded up."""
+        return Depth(
+            bids=_bucketed(self.bids, step, levels), asks=_bucketed(self.asks, step, levels)
+        )
+
+    def queue_ahead(self, order: RestingOrder) -> tuple[int, int]:
+        """Orders and visible lots in front of ``order`` at its own price."""
+        side = self.side(order.side)
+        orders = lots = 0
+        for other in side.levels[side.key(order.price)]:
+            if other is order:
+                break
+            orders += 1
+            lots += other.remaining
+        return orders, lots
 
     def entries(self, side: Side | None = None) -> Iterator[BookEntry]:
         """L3 view: resting orders in priority order, bids then asks (or one side)."""
@@ -331,3 +358,18 @@ def _aggregate(side: BookSide, limit: int | None) -> list[DepthLevel]:
     keys = side.keys if limit is None else side.keys.islice(0, limit)
     levels = side.levels
     return [DepthLevel(lvl.price, lvl.qty, lvl.count) for lvl in (levels[k] for k in keys)]
+
+
+def _bucketed(side: BookSide, step: int, limit: int) -> list[DepthLevel]:
+    out: list[DepthLevel] = []
+    for level in side:
+        # Away from the touch on both sides, so a bucket never looks better than its orders.
+        price = -(-level.price // step) * step if side.sign > 0 else level.price // step * step
+        if out and out[-1].price == price:
+            qty, orders = out[-1].qty + level.qty, out[-1].orders + level.count
+            out[-1] = DepthLevel(price, qty, orders)
+        elif len(out) == limit:
+            break
+        else:
+            out.append(DepthLevel(price, level.qty, level.count))
+    return out

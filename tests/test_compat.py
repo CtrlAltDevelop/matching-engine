@@ -1,4 +1,9 @@
-"""Files written by 0.3.0 must load and replay to exactly the same state and events."""
+"""Files written by earlier releases must load and replay to exactly the same state and events.
+
+The fixtures were written by running that release's own code. The 0.4 one mixes every
+command and order type of 0.4.1, ends in an auction, and includes stops that fired as an
+auction was closed, which later releases only do when replaying such a log.
+"""
 
 from __future__ import annotations
 
@@ -8,15 +13,19 @@ import shutil
 from pathlib import Path
 
 import msgspec
+import pytest
 
 from matching_engine.journal import Journal, read_history
 
-FIXTURE = Path(__file__).parent / "fixtures" / "v0_3"
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
-def test_a_0_3_log_and_snapshot_recover_and_replay_identically(tmp_path: Path) -> None:
+@pytest.mark.parametrize("release", ["v0_3", "v0_4"])
+def test_an_old_log_and_snapshot_recover_and_replay_identically(
+    tmp_path: Path, release: str
+) -> None:
     root = tmp_path / "market"
-    shutil.copytree(FIXTURE, root)
+    shutil.copytree(FIXTURES / release, root)
     expected = json.loads((root / "expected.json").read_text())
 
     engine, report = Journal(root, fsync=False).recover()

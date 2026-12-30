@@ -29,8 +29,24 @@ class Settings:
     max_order_qty: Mapping[str, Decimal] = field(default_factory=dict)  # per symbol
     admin_token: str = field(default="", repr=False)  # empty: no admin route
     rebuild_history: bool = False  # replay the WAL at startup to refill trades and candles
+    rate_limit: int = 0  # new orders and amends per second, account and market; 0: no limit
+    archive_dir: Path | None = None  # keep log segments here instead of deleting them
 
     def __post_init__(self) -> None:
+        for name in (
+            "batch_max",
+            "queue_max",
+            "snapshot_every",
+            "depth_levels",
+            "subscriber_queue",
+        ):
+            if getattr(self, name) < 1:
+                raise ValueError(f"ME_{name.upper()}: must be at least 1")
+        if self.rate_limit < 0:
+            raise ValueError("ME_RATE_LIMIT: must not be negative")
+        symbols = [spec.symbol for spec in self.markets]
+        if len(set(symbols)) != len(symbols):
+            raise ValueError("ME_MARKETS: a symbol is listed twice")
         token = self.admin_token
         if token and not (len(token) >= MIN_TOKEN and token.isascii() and token.isprintable()):
             raise ValueError(
@@ -62,6 +78,8 @@ class Settings:
             admin_token=env.get("ME_ADMIN_TOKEN", ""),
             rebuild_history=env.get("ME_REBUILD_HISTORY", "0").lower()
             in {"1", "true", "yes", "on"},
+            rate_limit=int(env.get("ME_RATE_LIMIT", defaults.rate_limit)),
+            archive_dir=Path(archive) if (archive := env.get("ME_ARCHIVE_DIR")) else None,
         )
 
 

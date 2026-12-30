@@ -21,16 +21,17 @@ def trail_level(o: NewOrder, price: int) -> int:
 class StopBook:
     """Stops in arrival order, with price indexes so a command only looks at what it hits."""
 
-    __slots__ = ("_accounts", "_arrivals", "_buys", "_count", "_sells", "orders", "trailing")
+    __slots__ = ("_accounts", "_arrivals", "_count", "_falling", "_rising", "orders", "trailing")
 
     def __init__(self) -> None:
         # Arrival order. Public for the engine's hot path, which must not mutate it.
         self.orders: dict[int, NewOrder] = {}
         self._arrivals: dict[int, int] = {}
         self._count = 0
-        # (stop_price, arrival, order_id): a buy fires from the low end, a sell from the high.
-        self._buys: SortedList[tuple[int, int, int]] = SortedList()
-        self._sells: SortedList[tuple[int, int, int]] = SortedList()
+        # (stop_price, arrival, order_id). ``_rising`` fires once the price is at or above the
+        # stop, from its low end: buys, and if-touched sells. ``_falling`` is the reverse.
+        self._rising: SortedList[tuple[int, int, int]] = SortedList()
+        self._falling: SortedList[tuple[int, int, int]] = SortedList()
         self._accounts: dict[int, dict[int, None]] = {}
         self.trailing: dict[int, None] = {}  # ids whose stop price follows the market
 
@@ -52,6 +53,9 @@ class StopBook:
     def of(self, account: int) -> list[NewOrder]:
         """One account's stops, in arrival order."""
         return [self.orders[i] for i in self._accounts.get(account, ())]
+
+    def count_of(self, account: int) -> int:
+        return len(self._accounts.get(account, ()))
 
     def add(self, o: NewOrder) -> None:
         self._count += 1
@@ -80,26 +84,32 @@ class StopBook:
         for order_id in self.trailing:
             o = self.orders[order_id]
             level = trail_level(o, price)
-            if level == o.stop_price:
-                continue
-            key = self._arrivals[order_id]
-            if o.stop_price:
-                self._side(o).remove((o.stop_price, key, order_id))
-            self.orders[order_id] = msgspec.structs.replace(o, stop_price=level)
-            self._side(o).add((level, key, order_id))
+            if level != o.stop_price:
+                self.amend(msgspec.structs.replace(o, stop_price=level))
+
+    def amend(self, new: NewOrder) -> None:
+        """Replace a parked stop by a changed version of itself, keeping its arrival position."""
+        old = self.orders[new.order_id]
+        arrival = self._arrivals[new.order_id]
+        if old.stop_price:
+            self._side(old).remove((old.stop_price, arrival, old.order_id))
+        self.orders[new.order_id] = new
+        if new.stop_price:
+            self._side(new).add((new.stop_price, arrival, new.order_id))
 
     def hit(self, last: int) -> list[NewOrder]:
         """Every stop the price ``last`` has reached, in arrival order."""
         if not last:
             return []
-        buys, sells = self._buys, self._sells
+        rising, falling = self._rising, self._falling
         found: list[tuple[int, int, int]] = []
-        if buys and buys[0][0] <= last:
-            found += buys[: buys.bisect_left((last + 1, 0, 0))]
-        if sells and sells[-1][0] >= last:
-            found += sells[sells.bisect_left((last, 0, 0)) :]
+        if rising and rising[0][0] <= last:
+            found += rising[: rising.bisect_left((last + 1, 0, 0))]
+        if falling and falling[-1][0] >= last:
+            found += falling[falling.bisect_left((last, 0, 0)) :]
         found.sort(key=lambda entry: entry[1])
         return [self.orders[entry[2]] for entry in found]
 
     def _side(self, o: NewOrder) -> SortedList[tuple[int, int, int]]:
-        return self._buys if o.side is Side.BUY else self._sells
+        if_touched = o.options is not None and o.options.if_touched
+        return self._rising if (o.side is Side.BUY) is not if_touched else self._falling

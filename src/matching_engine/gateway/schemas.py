@@ -186,7 +186,7 @@ class AmendStopRequest(BaseModel):
     trail_offset: Decimal | None = None
 
     def to_command(self, spec: MarketSpec, order_id: int, account: int) -> AmendStop:
-        if not self.model_fields_set:
+        if not self.model_dump(exclude_none=True):
             raise ValueError("nothing to change")
         return AmendStop(
             order_id,

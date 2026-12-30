@@ -174,6 +174,8 @@ def test_an_account_sees_its_own_fills(client: TestClient) -> None:
     ]
     assert [f["trade_id"] for f in get(client, "/fills", account=2, after=1)["fills"]] == [2]
     assert [f["trade_id"] for f in get(client, "/fills", account=2, limit=1)["fills"]] == [2]
+    older = get(client, "/fills", account=1, limit=1)["fills"]
+    assert [f["trade_id"] for f in older] == [1], "others' trades do not count towards the limit"
     assert get(client, "/fills", account=9)["fills"] == []
 
 
@@ -218,8 +220,13 @@ def test_a_mass_cancel_can_be_filtered(client: TestClient) -> None:
     gone = client.delete(f"{BTC}/orders", params={"account": 1, "side": "buy", "min_price": "95"})
     bad = client.delete(f"{BTC}/orders", params={"account": 1, "min_price": "0.001"})
 
+    upside_down = client.delete(
+        f"{BTC}/orders", params={"account": 1, "min_price": "105", "max_price": "90"}
+    )
+
     assert gone.json()["cancelled"] == [2]
     assert bad.status_code == 422
+    assert upside_down.status_code == 422, "not a 200 that cancelled nothing"
     left = get(client, "/orders", account=1)["orders"]
     assert [o["order_id"] for o in left] == [1, 3]
 

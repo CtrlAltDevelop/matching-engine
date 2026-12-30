@@ -9,6 +9,7 @@ and none are sequenced.
 from __future__ import annotations
 
 import math
+from collections import Counter
 from typing import Annotated, Literal
 
 import msgspec
@@ -228,14 +229,18 @@ def _throttle(worker: MarketWorker, accounts: list[int]) -> None:
     """Count new orders and amends against their accounts' rate; 429 if one is over it."""
     if worker.rate is None:
         return
-    for account in dict.fromkeys(accounts):
-        wait = worker.rate.wait(account, accounts.count(account))
+    counted: list[tuple[int, int]] = []
+    for account, commands in Counter(accounts).items():
+        wait = worker.rate.wait(account, commands)
         if wait:
+            for paid in counted:  # none of the batch is placed, so nobody pays for it
+                worker.rate.refund(*paid)
             raise HTTPException(
                 status.HTTP_429_TOO_MANY_REQUESTS,
                 f"account {account} is over its rate limit",
                 headers={"Retry-After": str(math.ceil(wait))},
             )
+        counted.append((account, commands))
 
 
 def _numbered(template: NewOrder) -> Build:

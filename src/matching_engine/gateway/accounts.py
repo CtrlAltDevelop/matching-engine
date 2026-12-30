@@ -64,6 +64,8 @@ async def cancel_all(
     worker = market_or_404(request, symbol)
     try:
         low, high = (0 if p is None else worker.spec.to_ticks(p) for p in (min_price, max_price))
+        if high and low > high:
+            raise ValueError("min_price is above max_price")
     except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     try:

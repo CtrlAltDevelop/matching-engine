@@ -15,7 +15,9 @@ length field cannot silently re-frame the rest of the file.
 Recovery rules (see ``docs/adr/0002-wal-format-and-fsync-policy.md``):
 
 * A record that runs past end-of-file is a *torn write*: the process died in
-  the middle of an append. Everything from that record on is discarded.
+  the middle of an append. Everything from that record on is discarded. If a
+  whole record can still be found after it, though, its length was damaged and
+  acknowledged data follows, which is corruption.
 * A checksum failure on the **last** record (nothing but end-of-file or zero
   fill after it) is also a torn write — the sector reached the disk only
   partly.
@@ -79,7 +81,11 @@ _EXPIRE = struct.Struct("<BQq")
 _CANCEL_ALL = struct.Struct("<BQqQ")
 # kind, seq, ts, mode
 _SET_MODE = struct.Struct("<BQqB")
-_MAX_PAYLOAD = max(_NEW.size, _CANCEL.size, _REPLACE.size, _NEW_EXT.size + MAX_CLIENT_ORDER_ID)
+# kind, seq, ts, then the command as MessagePack: whatever the fixed layouts cannot hold
+_HEAD = _EXPIRE
+_PACK = msgspec.msgpack.Encoder()
+_UNPACK: msgspec.msgpack.Decoder[Command] = msgspec.msgpack.Decoder(Command)
+_MAX_PAYLOAD = 512
 
 _KIND_NEW = 1
 _KIND_CANCEL = 2
@@ -90,18 +96,21 @@ _KIND_CANCEL_ALL = 6
 _KIND_SET_MODE = 7
 _KIND_NEW_EXT = 8
 _KIND_EXPIRE = 9
+_KIND_PACKED = 10
+_LONG_NEW = {_KIND_NEW_STOP: _NEW_STOP, _KIND_NEW_CLIENT_ID: _NEW_STOP, _KIND_NEW_EXT: _NEW_EXT}
 _FLAG_POST_ONLY = 0x01
 
 # Enum <-> byte code tables. Codes are positions in these tuples, so new
 # members may only ever be appended — reordering would reinterpret old logs.
 _SIDES = (Side.BUY, Side.SELL)
-_TYPES = (OrderType.LIMIT, OrderType.MARKET)
+_TYPES = (OrderType.LIMIT, OrderType.MARKET, OrderType.MARKET_TO_LIMIT)
 _TIFS = (TimeInForce.GTC, TimeInForce.IOC, TimeInForce.FOK)
 _STPS = (
     SelfTradePrevention.NONE,
     SelfTradePrevention.CANCEL_TAKER,
     SelfTradePrevention.CANCEL_MAKER,
     SelfTradePrevention.CANCEL_BOTH,
+    SelfTradePrevention.DECREMENT,
 )
 _MODES = (MarketMode.OPEN, MarketMode.CANCEL_ONLY, MarketMode.HALTED, MarketMode.AUCTION)
 _MODE_CODE = {m: i for i, m in enumerate(_MODES)}
@@ -125,111 +134,138 @@ class TornTail(msgspec.Struct, frozen=True):
 
 def encode(sc: SequencedCommand) -> bytes:
     """Frame one command as a complete record, header included."""
-    cmd = sc.command
-    if type(cmd) is NewOrder:
-        fields = (
-            sc.seq,
-            sc.ts,
-            cmd.order_id,
-            cmd.account,
-            _SIDE_CODE[cmd.side],
-            _TYPE_CODE[cmd.order_type],
-            _TIF_CODE[cmd.tif] | (_STP_CODE[cmd.stp] << 4),
-            _FLAG_POST_ONLY if cmd.post_only else 0,
-            cmd.price,
-            cmd.qty,
-        )
-        client_id = cmd.client_order_id.encode("ascii")
-        if len(client_id) > MAX_CLIENT_ORDER_ID:
-            raise ValueError(f"client_order_id is longer than {MAX_CLIENT_ORDER_ID} bytes")
-        if cmd.display_qty or cmd.expire_at or cmd.trail:
-            extra = (cmd.stop_price, cmd.display_qty, cmd.expire_at, cmd.trail)
-            payload = _NEW_EXT.pack(_KIND_NEW_EXT, *fields, *extra) + client_id
-        elif client_id:
-            head = _NEW_STOP.pack(_KIND_NEW_CLIENT_ID, *fields, cmd.stop_price)
-            payload = head + client_id
-        elif cmd.stop_price:
-            payload = _NEW_STOP.pack(_KIND_NEW_STOP, *fields, cmd.stop_price)
-        else:
-            payload = _NEW.pack(_KIND_NEW, *fields)
-    elif type(cmd) is CancelOrder:
-        payload = _CANCEL.pack(_KIND_CANCEL, sc.seq, sc.ts, cmd.order_id, cmd.account)
-    elif type(cmd) is CancelAll:
-        payload = _CANCEL_ALL.pack(_KIND_CANCEL_ALL, sc.seq, sc.ts, cmd.account)
-    elif type(cmd) is ExpireOrders:
-        payload = _EXPIRE.pack(_KIND_EXPIRE, sc.seq, sc.ts)
-    elif type(cmd) is SetMode:
-        payload = _SET_MODE.pack(_KIND_SET_MODE, sc.seq, sc.ts, _MODE_CODE[cmd.mode])
-    else:
-        assert type(cmd) is ReplaceOrder
-        payload = _REPLACE.pack(
-            _KIND_REPLACE, sc.seq, sc.ts, cmd.order_id, cmd.account, cmd.price, cmd.qty
-        )
+    payload = _new_order(sc, sc.command) if type(sc.command) is NewOrder else _payload(sc)
     length = len(payload)
     return _FRAME.pack(length, zlib.crc32(payload, zlib.crc32(_LENGTH.pack(length)))) + payload
 
 
-def decode(payload: bytes) -> SequencedCommand:
-    kind = payload[0]
-    layout = {_KIND_NEW_CLIENT_ID: _NEW_STOP, _KIND_NEW_EXT: _NEW_EXT}.get(kind)
-    has_tail = layout is not None and (
-        layout.size + (kind == _KIND_NEW_CLIENT_ID)
-        <= len(payload)
-        <= layout.size + MAX_CLIENT_ORDER_ID
-    )
-    if (
-        has_tail
-        or (kind == _KIND_NEW and len(payload) == _NEW.size)
-        or (kind == _KIND_NEW_STOP and len(payload) == _NEW_STOP.size)
-    ):
-        stop_price = display_qty = expire_at = trail = 0
-        client_id = ""
-        if kind == _KIND_NEW:
-            _, seq, ts, oid, account, side, otype, tif_stp, flags, price, qty = _NEW.unpack(payload)
-        elif kind == _KIND_NEW_EXT:
-            (_, seq, ts, oid, account, side, otype, tif_stp, flags, price, qty, *extra) = (
-                _NEW_EXT.unpack_from(payload)
-            )
-            stop_price, display_qty, expire_at, trail = extra
-            client_id = payload[_NEW_EXT.size :].decode("ascii")
-        else:
-            _, seq, ts, oid, account, side, otype, tif_stp, flags, price, qty, stop_price = (
-                _NEW_STOP.unpack_from(payload)
-            )
-            client_id = payload[_NEW_STOP.size :].decode("ascii")
-        command: Command = NewOrder(
-            oid,
-            account,
-            _SIDES[side],
-            price,
-            qty,
-            _TYPES[otype],
-            _TIFS[tif_stp & 0x0F],
-            bool(flags & _FLAG_POST_ONLY),
-            _STPS[tif_stp >> 4],
-            stop_price,
-            client_id,
-            display_qty,
-            expire_at,
-            trail,
+def _payload(sc: SequencedCommand) -> bytes:
+    cmd = sc.command
+    if type(cmd) is CancelOrder:
+        return _CANCEL.pack(_KIND_CANCEL, sc.seq, sc.ts, cmd.order_id, cmd.account)
+    if type(cmd) is ReplaceOrder and not cmd.post_only:
+        return _REPLACE.pack(
+            _KIND_REPLACE, sc.seq, sc.ts, cmd.order_id, cmd.account, cmd.price, cmd.qty
         )
-    elif kind == _KIND_EXPIRE and len(payload) == _EXPIRE.size:
-        _, seq, ts = _EXPIRE.unpack(payload)
-        command = ExpireOrders()
-    elif kind == _KIND_SET_MODE and len(payload) == _SET_MODE.size:
-        _, seq, ts, mode = _SET_MODE.unpack(payload)
-        command = SetMode(_MODES[mode])
-    elif kind == _KIND_CANCEL_ALL and len(payload) == _CANCEL_ALL.size:
-        _, seq, ts, account = _CANCEL_ALL.unpack(payload)
-        command = CancelAll(account)
-    elif kind == _KIND_CANCEL and len(payload) == _CANCEL.size:
-        _, seq, ts, oid, account = _CANCEL.unpack(payload)
-        command = CancelOrder(oid, account)
-    elif kind == _KIND_REPLACE and len(payload) == _REPLACE.size:
-        _, seq, ts, oid, account, price, qty = _REPLACE.unpack(payload)
-        command = ReplaceOrder(oid, account, price, qty)
-    else:
-        raise WalCorruptionError(f"unknown record kind {kind} with {len(payload)} bytes")
+    if type(cmd) is CancelAll and cmd.side is None and not (cmd.min_price or cmd.max_price):
+        return _CANCEL_ALL.pack(_KIND_CANCEL_ALL, sc.seq, sc.ts, cmd.account)
+    if type(cmd) is ExpireOrders:
+        return _EXPIRE.pack(_KIND_EXPIRE, sc.seq, sc.ts)
+    if type(cmd) is SetMode and not (cmd.until or cmd.hold_stops):
+        return _SET_MODE.pack(_KIND_SET_MODE, sc.seq, sc.ts, _MODE_CODE[cmd.mode])
+    return _packed(sc)
+
+
+def _packed(sc: SequencedCommand) -> bytes:
+    payload = _HEAD.pack(_KIND_PACKED, sc.seq, sc.ts) + _PACK.encode(sc.command)
+    assert len(payload) <= _MAX_PAYLOAD, "no command comes near this"
+    return payload
+
+
+def _new_order(sc: SequencedCommand, cmd: NewOrder) -> bytes:
+    client_id = cmd.client_order_id.encode("ascii")
+    if len(client_id) > MAX_CLIENT_ORDER_ID:
+        raise ValueError(f"client_order_id is longer than {MAX_CLIENT_ORDER_ID} bytes")
+    if cmd.options is not None:
+        return _packed(sc)
+    fields = (
+        sc.seq,
+        sc.ts,
+        cmd.order_id,
+        cmd.account,
+        _SIDE_CODE[cmd.side],
+        _TYPE_CODE[cmd.order_type],
+        _TIF_CODE[cmd.tif] | (_STP_CODE[cmd.stp] << 4),
+        _FLAG_POST_ONLY if cmd.post_only else 0,
+        cmd.price,
+        cmd.qty,
+    )
+    if cmd.display_qty or cmd.expire_at or cmd.trail:
+        extra = (cmd.stop_price, cmd.display_qty, cmd.expire_at, cmd.trail)
+        return _NEW_EXT.pack(_KIND_NEW_EXT, *fields, *extra) + client_id
+    if client_id:
+        return _NEW_STOP.pack(_KIND_NEW_CLIENT_ID, *fields, cmd.stop_price) + client_id
+    if cmd.stop_price:
+        return _NEW_STOP.pack(_KIND_NEW_STOP, *fields, cmd.stop_price)
+    return _NEW.pack(_KIND_NEW, *fields)
+
+
+def decode(payload: bytes) -> SequencedCommand:
+    kind, size = payload[0], len(payload)
+    try:
+        if kind == _KIND_NEW and size == _NEW.size:
+            _, seq, ts, oid, account, side, otype, tif_stp, flags, price, qty = _NEW.unpack(payload)
+            command: Command = NewOrder(
+                oid,
+                account,
+                _SIDES[side],
+                price,
+                qty,
+                _TYPES[otype],
+                _TIFS[tif_stp & 0x0F],
+                bool(flags & _FLAG_POST_ONLY),
+                _STPS[tif_stp >> 4],
+            )
+        elif kind == _KIND_CANCEL and size == _CANCEL.size:
+            _, seq, ts, oid, account = _CANCEL.unpack(payload)
+            command = CancelOrder(oid, account)
+        elif kind == _KIND_REPLACE and size == _REPLACE.size:
+            _, seq, ts, oid, account, price, qty = _REPLACE.unpack(payload)
+            command = ReplaceOrder(oid, account, price, qty)
+        elif kind in _LONG_NEW and _long_new_fits(kind, size):
+            return _decode_long_new(kind, payload)
+        elif kind == _KIND_EXPIRE and size == _EXPIRE.size:
+            _, seq, ts = _EXPIRE.unpack(payload)
+            command = ExpireOrders()
+        elif kind == _KIND_SET_MODE and size == _SET_MODE.size:
+            _, seq, ts, mode = _SET_MODE.unpack(payload)
+            command = SetMode(_MODES[mode])
+        elif kind == _KIND_CANCEL_ALL and size == _CANCEL_ALL.size:
+            _, seq, ts, account = _CANCEL_ALL.unpack(payload)
+            command = CancelAll(account)
+        elif kind == _KIND_PACKED and size > _HEAD.size:
+            _, seq, ts = _HEAD.unpack_from(payload)
+            command = _UNPACK.decode(payload[_HEAD.size :])
+        else:
+            raise WalCorruptionError(
+                f"unknown record kind {kind} with {size} bytes: written by a newer release?"
+            )
+    except (IndexError, UnicodeDecodeError, msgspec.DecodeError) as exc:
+        raise WalCorruptionError(
+            f"record of kind {kind} cannot be read ({exc}): written by a newer release?"
+        ) from exc
+    return SequencedCommand(seq, ts, command)
+
+
+def _long_new_fits(kind: int, size: int) -> bool:
+    fixed = _LONG_NEW[kind].size
+    if kind == _KIND_NEW_STOP:
+        return size == fixed
+    return fixed + (kind == _KIND_NEW_CLIENT_ID) <= size <= fixed + MAX_CLIENT_ORDER_ID
+
+
+def _decode_long_new(kind: int, payload: bytes) -> SequencedCommand:
+    layout = _LONG_NEW[kind]
+    (_, seq, ts, oid, account, side, otype, tif_stp, flags, price, qty, stop_price, *extra) = (
+        layout.unpack_from(payload)
+    )
+    display_qty, expire_at, trail = extra or (0, 0, 0)
+    command = NewOrder(
+        oid,
+        account,
+        _SIDES[side],
+        price,
+        qty,
+        _TYPES[otype],
+        _TIFS[tif_stp & 0x0F],
+        bool(flags & _FLAG_POST_ONLY),
+        _STPS[tif_stp >> 4],
+        stop_price,
+        payload[layout.size :].decode("ascii"),
+        display_qty,
+        expire_at,
+        trail,
+    )
     return SequencedCommand(seq, ts, command)
 
 
@@ -242,34 +278,58 @@ def _is_blank(data: bytes, start: int) -> bool:
     return not data[start:].strip(b"\0")
 
 
+def _record_follows(data: bytes, start: int) -> bool:
+    """Whether an intact record begins anywhere from ``start`` on.
+
+    Called for a record that claims to run past end-of-file, so at most
+    ``_MAX_PAYLOAD`` offsets are tried.
+    """
+    for pos in range(start, len(data) - _FRAME.size):
+        length, crc = _FRAME.unpack_from(data, pos)
+        end = pos + _FRAME.size + length
+        if 0 < length <= _MAX_PAYLOAD and end <= len(data):
+            body = data[pos + _FRAME.size : end]
+            if zlib.crc32(body, zlib.crc32(data[pos : pos + 4])) == crc:
+                return True
+    return False
+
+
 class SegmentReader:
     """Iterate the valid records of one segment, then report how it ended.
 
     After iteration, ``valid_end`` is the byte offset just past the last good
     record and ``torn`` describes any incomplete tail (``None`` if clean).
+    ``offset`` resumes from an earlier ``valid_end``.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, offset: int = 0) -> None:
         self.path = path
-        self.valid_end = 0
+        self._offset = offset
+        self.valid_end = offset
         self.torn: TornTail | None = None
 
     def __iter__(self) -> Iterator[SequencedCommand]:
-        data = self.path.read_bytes()
+        base = self._offset
+        with self.path.open("rb") as f:
+            f.seek(base)
+            data = f.read()
         size = len(data)
         header = len(MAGIC)
-        if size < header:
+        if base:
+            header = 0
+        elif size < header:
             # The process died while creating the segment.
             if size:
                 self.torn = TornTail(0, size, "incomplete segment header")
             return
-        if data[:header] != MAGIC:
+        elif data[:header] != MAGIC:
             raise WalCorruptionError(f"{self.path}: not a WAL segment")
 
         frame_size = _FRAME.size
         unpack_frame = _FRAME.unpack_from
         crc32 = zlib.crc32
-        pos = self.valid_end = header
+        pos = header
+        self.valid_end = base + pos
         while pos < size:
             if size - pos < frame_size:
                 self._tear(pos, size, "incomplete record header")
@@ -281,8 +341,13 @@ class SegmentReader:
                 if _is_blank(data, pos):
                     self._tear(pos, size, "zero-filled tail")
                     return
-                raise WalCorruptionError(f"{self.path}: bad record length {length} at {pos}")
+                raise WalCorruptionError(f"{self.path}: bad record length {length} at {base + pos}")
             if end > size:
+                if _record_follows(data, start):
+                    raise WalCorruptionError(
+                        f"{self.path}: damaged record length at offset {base + pos}"
+                        " with records after it"
+                    )
                 self._tear(pos, size, "incomplete record")
                 return
             payload = data[start:end]
@@ -291,13 +356,14 @@ class SegmentReader:
                     self._tear(pos, size, "checksum mismatch in the last record")
                     return
                 raise WalCorruptionError(
-                    f"{self.path}: checksum mismatch at offset {pos} with records after it"
+                    f"{self.path}: checksum mismatch at offset {base + pos} with records after it"
                 )
             yield decode(payload)
-            pos = self.valid_end = end
+            pos = end
+            self.valid_end = base + end
 
-    def _tear(self, offset: int, size: int, reason: str) -> None:
-        self.torn = TornTail(offset, size - offset, reason)
+    def _tear(self, pos: int, size: int, reason: str) -> None:
+        self.torn = TornTail(self.valid_end, size - pos, reason)
 
 
 class SegmentWriter:

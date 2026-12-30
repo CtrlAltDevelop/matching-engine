@@ -20,7 +20,8 @@ from pathlib import Path
 
 import msgspec
 
-from matching_engine.engine import EngineState, MatchingEngine
+from matching_engine.engine import MatchingEngine
+from matching_engine.state import EngineState, encode_clients, hash_state
 from matching_engine.wal import fsync_directory
 
 MAGIC = b"MESNAP1\n"
@@ -39,7 +40,12 @@ class Snapshot(msgspec.Struct, frozen=True):
 
 def encode_snapshot(engine: MatchingEngine, last_ts: int) -> bytes:
     """Serialize the engine. Must run while nothing is mutating it."""
-    body = msgspec.msgpack.encode(Snapshot(engine.export_state(), engine.state_hash(), last_ts))
+    state = engine.export_state()
+    clients = encode_clients(state.client_orders)  # large: encoded once, for the hash and the file
+    fields = msgspec.structs.asdict(state) | {"client_orders": msgspec.Raw(clients)}
+    body = msgspec.msgpack.encode(  # the layout of Snapshot
+        {"state": fields, "state_hash": hash_state(state, clients), "last_ts": last_ts}
+    )
     return MAGIC + _HEADER.pack(zlib.crc32(body), len(body)) + body
 
 

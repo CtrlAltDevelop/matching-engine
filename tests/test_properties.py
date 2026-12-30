@@ -18,7 +18,7 @@ from matching_engine.domain import (
     TimeInForce,
 )
 from matching_engine.engine import MatchingEngine
-from matching_engine.events import Event, OrderAccepted, OrderCancelled, Trade
+from matching_engine.events import Event, OrderAccepted, OrderCancelled, OrderReduced, Trade
 
 ACCOUNTS = st.integers(1, 3)  # few accounts, so self-trade prevention actually fires
 
@@ -108,6 +108,8 @@ def test_every_accepted_lot_is_filled_cancelled_or_still_resting(
                 assert e.price <= taker.price if taker.side is Side.BUY else e.price >= taker.price
         elif isinstance(e, OrderCancelled):
             open_qty[e.order_id] -= e.remaining
+        elif isinstance(e, OrderReduced):  # decremented by self-trade prevention
+            open_qty[e.order_id] -= e.qty
 
     resting = {oid: o.remaining for oid, o in engine.book.orders.items()}
     assert {oid: q for oid, q in open_qty.items() if q} == resting

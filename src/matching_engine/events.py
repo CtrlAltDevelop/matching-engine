@@ -12,7 +12,14 @@ from enum import StrEnum
 
 import msgspec
 
-from matching_engine.domain import MarketMode, OrderType, Side, TimeInForce
+from matching_engine.domain import (
+    MarketMode,
+    MarketRules,
+    OrderOptions,
+    OrderType,
+    Side,
+    TimeInForce,
+)
 
 
 class RejectReason(StrEnum):
@@ -29,6 +36,13 @@ class RejectReason(StrEnum):
     MARKET_HALTED = "market_halted"
     INVALID_EXPIRY = "invalid_expiry"
     NOT_ALLOWED_IN_AUCTION = "not_allowed_in_auction"
+    INVALID_OPTIONS = "invalid_options"  # options that do not go together, or with this order
+    MIN_QUANTITY_NOT_FILLABLE = "min_quantity_not_fillable"
+    NO_LIQUIDITY = "no_liquidity"  # market-to-limit with nothing to take a price from
+    ACCOUNT_BLOCKED = "account_blocked"
+    TOO_MANY_OPEN_ORDERS = "too_many_open_orders"
+    PRICE_OUTSIDE_LIMITS = "price_outside_limits"
+    INVALID_RULES = "invalid_rules"
 
 
 class CancelReason(StrEnum):
@@ -36,6 +50,9 @@ class CancelReason(StrEnum):
     UNFILLED = "unfilled"  # IOC or market remainder with nothing left to cross
     SELF_TRADE = "self_trade"  # removed by self-trade prevention
     EXPIRED = "expired"  # a good-till-date order reached its date
+    LINKED = "linked"  # another order of its one-cancels-other group traded or triggered
+    TIMER = "timer"  # the account's cancel-all-after deadline passed
+    OPERATOR = "operator"  # an operator purged the market or blocked the account
 
 
 class OrderAccepted(
@@ -54,6 +71,7 @@ class OrderAccepted(
     display_qty: int = 0
     expire_at: int = 0
     trail: int = 0
+    options: OrderOptions | None = None
 
 
 class Trade(msgspec.Struct, frozen=True, gc=False, tag="trade"):
@@ -98,6 +116,34 @@ class OrderReplaced(msgspec.Struct, frozen=True, gc=False, tag="order_replaced")
     kept_priority: bool
 
 
+class OrderReduced(msgspec.Struct, frozen=True, gc=False, tag="order_reduced"):
+    """``qty`` lots were taken off an order without trading; ``remaining`` are still open.
+
+    ``reason`` is ``user``, or ``self_trade`` when self-trade prevention decremented it.
+    """
+
+    seq: int
+    ts: int
+    order_id: int
+    account: int
+    qty: int
+    remaining: int
+    reason: CancelReason
+
+
+class StopAmended(msgspec.Struct, frozen=True, gc=False, tag="stop_amended"):
+    """A parked stop changed. These are its new values; ``stop_price`` 0 means none yet."""
+
+    seq: int
+    ts: int
+    order_id: int
+    account: int
+    stop_price: int
+    price: int
+    qty: int
+    trail: int
+
+
 class OrderTriggered(msgspec.Struct, frozen=True, gc=False, tag="order_triggered"):
     """A parked stop order hit its stop price and was submitted to the book."""
 
@@ -121,6 +167,28 @@ class ModeChanged(msgspec.Struct, frozen=True, gc=False, tag="mode_changed"):
     mode: MarketMode
 
 
+class CancelTimerSet(msgspec.Struct, frozen=True, gc=False, tag="cancel_timer_set"):
+    """Everything the account has open is cancelled at ``deadline``; 0: the timer is off."""
+
+    seq: int
+    ts: int
+    account: int
+    deadline: int
+
+
+class AccountBlocked(msgspec.Struct, frozen=True, gc=False, tag="account_blocked"):
+    seq: int
+    ts: int
+    account: int
+    blocked: bool
+
+
+class RulesChanged(msgspec.Struct, frozen=True, gc=False, tag="rules_changed"):
+    seq: int
+    ts: int
+    rules: MarketRules
+
+
 type Event = (
     OrderAccepted
     | Trade
@@ -129,4 +197,9 @@ type Event = (
     | OrderTriggered
     | OrderRejected
     | ModeChanged
+    | OrderReduced
+    | StopAmended
+    | CancelTimerSet
+    | AccountBlocked
+    | RulesChanged
 )

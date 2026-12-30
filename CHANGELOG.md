@@ -8,6 +8,11 @@ cannot read the previous release's files is a major version.
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-30
+
+- Releasing: PyPI and the web page are deployed only by publishing a GitHub release of a
+  commit on `main`; a tag alone deploys nothing. No change to the engine or the gateway.
+
 ## [0.5.0] — 2026-12-30
 
 ### Added
@@ -263,7 +268,8 @@ Running it:
 - Golden, property-based, replay, crash (killed subprocess) and gateway tests;
   engine, recovery and end-to-end benchmarks.
 
-[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/CtrlAltDevelop/matching-engine/compare/v0.3.0...v0.4.0
